@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -66,7 +65,7 @@ internal sealed class EasyTierHudReadException(EasyTierHudIssue overview, EasyTi
         {
             string Explain(EasyTierHudIssue issue) => issue switch
             {
-                EasyTierHudIssue.StartFailed => "命令启动失败",
+                EasyTierHudIssue.StartFailed => "读取状态失败",
                 EasyTierHudIssue.TimedOut => "本机查询超时",
                 EasyTierHudIssue.RpcFailed => "本机查询返回错误",
                 EasyTierHudIssue.OutputInvalid => "返回格式异常",
@@ -97,15 +96,40 @@ internal sealed record EasyTierHudSnapshot(IReadOnlyList<EasyTierHudPeer> Peers)
 
 internal static class EasyTierHudReader
 {
+    private static readonly ConditionalWeakTable<EasyTierHudEndpoint, SnapshotQuery> Queries = new();
+
+    private sealed class SnapshotQuery
+    {
+        internal Task<EasyTierHudSnapshot>? Job;
+    }
+
     internal static Task<EasyTierHudSnapshot> ReadAsync(EasyTierHudEndpoint endpoint)
     {
         // Runtime has only a managed in-process provider. The legacy parser
         // below is retained for offline compatibility data/tests, never queried.
-        if(endpoint.ManagedSnapshot is not { } managed)
+        if (endpoint.ManagedSnapshot is not { } managed)
             return Task.FromException<EasyTierHudSnapshot>(new EasyTierHudReadException(
-                EasyTierHudIssue.RpcFailed,EasyTierHudIssue.RpcFailed));
-        try{return Task.FromResult(managed());}
-        catch(Exception e){return Task.FromException<EasyTierHudSnapshot>(e);}
+                EasyTierHudIssue.RpcFailed, EasyTierHudIssue.RpcFailed));
+        var state = Queries.GetValue(endpoint, _ => new SnapshotQuery());
+        lock (state)
+        {
+            if (state.Job is { IsCompleted: false } current)
+                return current;
+            state.Job = Task.Run(() =>
+            {
+                try
+                {
+                    return managed() ?? throw new EasyTierHudReadException(
+                        EasyTierHudIssue.OutputInvalid, EasyTierHudIssue.OutputInvalid);
+                }
+                catch (EasyTierHudReadException) { throw; }
+                catch
+                {
+                    throw new EasyTierHudReadException(EasyTierHudIssue.RpcFailed, EasyTierHudIssue.RpcFailed);
+                }
+            });
+            return state.Job;
+        }
     }
 
     internal static JsonDocument ReadArray(string output)

@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.Loader;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
@@ -22,6 +21,7 @@ static void Check(bool pass, string label)
 static void Run(Assembly mod)
 {
     const BindingFlags flags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+    const BindingFlags instanceFlags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
     Type Find(string name) => mod.GetType("Sts2LanConnect.Scripts." + name, true)!;
     var names = Find("LanPlayerProfileRegistry");
     var bridge = Find("EasyTierPlayerNameBridge");
@@ -44,8 +44,12 @@ static void Run(Assembly mod)
     Check(PassThrough(PlatformType.None, host), "plain LAN without EasyTier uses original naming");
     var service = DispatchProxy.Create<INetGameService, NameFixtureService>();
     var fixture = (NameFixtureService)(object)service;
-    using var process = Process.GetCurrentProcess();
-    session.GetField("_process", flags)!.SetValue(null, process);
+    var room = Find("EasyTierRoom").GetMethod("Create", flags)!.Invoke(null, null)!;
+    var transportType = Find("TransportSession");
+    var transportCtor = transportType.GetConstructors(instanceFlags).Single();
+    var emptyLinks = Array.CreateInstance(transportCtor.GetParameters()[4].ParameterType.GetElementType()!, 0);
+    var transport = transportCtor.Invoke([room, true, 0u, (ushort)0, emptyLinks, false, false, false, new Action<string>(_ => { }), true]);
+    session.GetField("_process", flags)!.SetValue(null, transport);
     session.GetField("_hudEndpoint", flags)!.SetValue(null, endpoint);
     session.GetField("_hudService", flags)!.SetValue(null, service);
     try
@@ -66,6 +70,7 @@ static void Run(Assembly mod)
         session.GetField("_hudService", flags)!.SetValue(null, null);
         session.GetField("_hudEndpoint", flags)!.SetValue(null, null);
         session.GetField("_process", flags)!.SetValue(null, null);
+        transportType.GetMethod("Stop", instanceFlags)?.Invoke(transport, null);
     }
 }
 

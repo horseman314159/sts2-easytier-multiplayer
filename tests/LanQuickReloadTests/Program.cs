@@ -272,33 +272,77 @@ static void Run(Assembly mod, string[] paths)
     string directory = Path.Combine(Path.GetTempPath(), "sts2-room-test-" + Guid.NewGuid().ToString("N"));
     try
     {
+        Directory.CreateDirectory(directory);
         var storeType = mod.GetType("Sts2LanConnect.Scripts.EasyTierRoomStore", true)!;
-        var store = Activator.CreateInstance(storeType, fields, null, [directory], null)!;
+        var envelopeType = mod.GetType("Sts2LanConnect.Scripts.RoomCodeEnvelope", true)!;
+        var store = storeType.GetMethod("Local", s)!.Invoke(null, null)!;
         remembered.GetMethod("Load", s)!.Invoke(null, [store]);
+        Check((bool)remembered.GetProperty("PersistenceLocked", s)!.GetValue(null)!,
+            "managed room vault starts locked before passphrase unlock");
         var older = roomType.GetMethod("Create", s)!.Invoke(null, null)!;
-        remembered.GetMethod("SetHost", s)!.Invoke(null, ["synthetic-key", older]);
+        var newer = roomType.GetMethod("Create", s)!.Invoke(null, null)!;
+        roomType.GetProperty("RelayKey", fields)!.SetValue(older, "0123456789abcdef");
+        roomType.GetProperty("RelayKey", fields)!.SetValue(newer, "fedcba9876543210");
+        string checkpointHex = new('a', 64);
+        remembered.GetMethod("SetHost", s)!.Invoke(null, [checkpointHex, older]);
         join.GetMethod("RememberJoinedRoom", s)!.Invoke(null, [older]);
-        join.GetMethod("RememberJoinedRoom", s)!.Invoke(null, [syntheticRoom]);
-        if (OperatingSystem.IsLinux())
+        join.GetMethod("RememberJoinedRoom", s)!.Invoke(null, [newer]);
+        var inMemory = storeType.GetMethod("Read", fields)!.Invoke(store, null)!;
+        Check(ReferenceEquals(inMemory.GetType().GetProperty("Host")!.GetValue(inMemory), older)
+            && ((Array)inMemory.GetType().GetProperty("Guests")!.GetValue(inMemory)!).Length == 2,
+            "in-memory EasyTierRoomStore tracks host and remembered guest rooms while locked");
+
+        const string vaultPassphrase = "fixture-vault-passphrase-020";
+        bool shortRejected = false;
+        try { envelopeType.GetMethod("Create", s)!.Invoke(null, ["too-short"]); }
+        catch (TargetInvocationException ex) when (ex.InnerException is InvalidOperationException)
+        { shortRejected = true; }
+        Check(shortRejected, "short room vault passphrase is rejected");
+
+        string olderCode = (string)roomType.GetMethod("Encode", fields)!.Invoke(older, null)!;
+        string newerCode = (string)roomType.GetMethod("Encode", fields)!.Invoke(newer, null)!;
+        string payload = System.Text.Json.JsonSerializer.Serialize(new
         {
-            var file = Path.Combine(directory, "rooms-v1");
-            Check(File.GetUnixFileMode(file) == (UnixFileMode.UserRead | UnixFileMode.UserWrite)
-                && File.GetUnixFileMode(directory) == (UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute)
-                && Directory.GetFiles(directory).Length == 1,
-                "Linux credential file and directory are private and no temp copies survive");
+            Checkpoint = checkpointHex,
+            Host = olderCode,
+            Guests = new[] { newerCode, olderCode }
+        });
+        string sealedBlob;
+        using (var envelope = (IDisposable)envelopeType.GetMethod("Create", s)!.Invoke(null, [vaultPassphrase])!)
+        {
+            sealedBlob = (string)envelopeType.GetMethod("Seal", fields)!.Invoke(envelope, [payload])!;
         }
+        Check(!sealedBlob.Contains(olderCode, StringComparison.Ordinal)
+            && !sealedBlob.Contains(newerCode, StringComparison.Ordinal)
+            && !sealedBlob.Contains(checkpointHex, StringComparison.Ordinal),
+            "sealed room vault ciphertext never exposes plaintext room codes or checkpoint");
+
+        string vaultFile = Path.Combine(directory, "remembered-rooms-managed-vault-v1.txt");
+        File.WriteAllText(vaultFile, sealedBlob);
         var startChild = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false };
         foreach (string a in new[] { Assembly.GetExecutingAssembly().Location, paths[0], paths[1], "--read-rooms", directory })
             startChild.ArgumentList.Add(a);
         using var child = Process.Start(startChild)!;
         if (!child.WaitForExit(15_000)) { child.Kill(true); throw new InvalidOperationException("Restart fixture timed out"); }
-        Check(child.ExitCode == 0, "a completely fresh process restores hosted and multiple guest room credentials");
-        File.WriteAllText(Path.Combine(directory, "rooms-v1"), "broken");
-        bool corruptRejected = false;
-        try { storeType.GetMethod("Read", fields)!.Invoke(store, null); }
+        Check(child.ExitCode == 0, "a completely fresh process unlocks and restores hosted and multiple guest room credentials");
+
+        bool wrongKeyRejected = false;
+        try { envelopeType.GetMethod("Unlock", s)!.Invoke(null, [sealedBlob, "wrong-vault-passphrase-020"]); }
+        catch (TargetInvocationException ex) when (ex.InnerException is System.Security.Cryptography.CryptographicException)
+        { wrongKeyRejected = true; }
+        Check(wrongKeyRejected, "wrong passphrase fails authenticated vault decryption");
+
+        bool corruptVaultRejected = false;
+        try { envelopeType.GetMethod("Unlock", s)!.Invoke(null, ["broken", vaultPassphrase]); }
+        catch (TargetInvocationException ex) when (ex.InnerException is FormatException or InvalidDataException)
+        { corruptVaultRejected = true; }
+        Check(corruptVaultRejected, "corrupted vault payload is rejected");
+
+        bool corruptStateRejected = false;
+        try { storeType.GetMethod("ParseState", s)!.Invoke(null, ["broken"]); }
         catch (TargetInvocationException ex) when (ex.InnerException is System.Text.Json.JsonException or IOException)
-        { corruptRejected = true; }
-        Check(corruptRejected, "corrupted credential file is rejected");
+        { corruptStateRejected = true; }
+        Check(corruptStateRejected, "corrupted decrypted room state JSON is rejected");
     }
     finally { if (Directory.Exists(directory)) Directory.Delete(directory, true); }
 
@@ -318,12 +362,17 @@ static void Run(Assembly mod, string[] paths)
 static void VerifyColdProcess(Assembly mod, string directory)
 {
     const BindingFlags flags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+    const string vaultPassphrase = "fixture-vault-passphrase-020";
     var storeType = mod.GetType("Sts2LanConnect.Scripts.EasyTierRoomStore", true)!;
-    var store = Activator.CreateInstance(storeType, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
-        null, [directory], null)!;
+    var envelopeType = mod.GetType("Sts2LanConnect.Scripts.RoomCodeEnvelope", true)!;
     var remembered = mod.GetType("Sts2LanConnect.Scripts.EasyTierRememberedRooms", true)!;
-    remembered.GetMethod("Load", flags)!.Invoke(null, [store]);
-    var state = remembered.GetProperty("Current", flags)!.GetValue(null)!;
+    string blob = File.ReadAllText(Path.Combine(directory, "remembered-rooms-managed-vault-v1.txt"));
+    object unlocked = envelopeType.GetMethod("Unlock", flags)!.Invoke(null, [blob, vaultPassphrase])!;
+    var vault = (IDisposable)unlocked.GetType().GetField("Item1")!.GetValue(unlocked)!;
+    string text;
+    using (vault) text = (string)unlocked.GetType().GetField("Item2")!.GetValue(unlocked)!;
+    object state = storeType.GetMethod("ParseState", flags)!.Invoke(null, [text])!;
+    remembered.GetProperty("Current", flags)!.SetValue(null, state);
     var host = state.GetType().GetProperty("Host")!.GetValue(state);
     var guests = (Array)state.GetType().GetProperty("Guests")!.GetValue(state)!;
     var checkpoint = (string?)state.GetType().GetProperty("Checkpoint")!.GetValue(state);
@@ -331,7 +380,7 @@ static void VerifyColdProcess(Assembly mod, string directory)
     var join = mod.GetType("Sts2LanConnect.Scripts.JoinFriendScreenPatches", true)!;
     var resumeTag = resume.GetMethod("Marker", flags)!.Invoke(null, [host]);
     var match = join.GetMethod("FindRememberedRoom", flags)!.Invoke(null, [resumeTag]);
-    if (checkpoint != "synthetic-key" || host is null || guests.Length != 2
+    if (checkpoint != new string('a', 64) || host is null || guests.Length != 2
         || !Equals(guests.GetValue(1), host) || Equals(guests.GetValue(0), host)
         || !Equals(match, host)) throw new InvalidOperationException("Cold room lookup failed");
 }

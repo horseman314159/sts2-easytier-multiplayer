@@ -5,6 +5,7 @@ namespace Sts2LanConnect.Scripts;
 
 internal sealed class TransportSession(EasyTierRoom room, bool host, uint ip, ushort port, (string Key,RelayDiscovery.Endpoint Endpoint)[] links,bool bond,bool redundant,bool latencyFirst,Action<string> linkEvent,bool directEnabled = true)
 {
+    private readonly object _lifeGate = new();
     private readonly CancellationTokenSource _lifetime = new();
     private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private Task? _run;
@@ -15,40 +16,61 @@ internal sealed class TransportSession(EasyTierRoom room, bool host, uint ip, us
     internal Peer? Peer => Bond?.Best ?? _solo;
     internal Uri Relay => links[0].Endpoint.Uri;
     internal string Token { get; } = EasyTierHudIdentity.NewToken();
-    private int _stop;
+    private bool _stopped;
+    private bool _disposed;
 
 
-    internal bool HasExited => _run?.IsCompleted ?? false;
+    internal bool HasExited
+    {
+        get { lock (_lifeGate) return _run?.IsCompleted ?? _stopped; }
+    }
     internal int SourcePort { set => Volatile.Write(ref _allowed, value); }
-    internal Task Completion => _run ?? Task.CompletedTask;
+    internal Task Completion
+    {
+        get { lock (_lifeGate) return _run ?? Task.CompletedTask; }
+    }
 
     internal async Task Start(CancellationToken token)
     {
-        _run = Task.Run(async () =>
+        token.ThrowIfCancellationRequested();
+        Task run;
+        lock (_lifeGate)
         {
-            try
+            if (_stopped)
             {
-                if(bond)
-                {
-                    Bond=new BondTransport(host,port,room.Name,room.Secret,Token,links,()=>Volatile.Read(ref _allowed),linkEvent,latencyFirst);
-                    var work=Bond.Run(redundant,_lifetime.Token);
-                    if(await Task.WhenAny(Bond.Ready,work)==work) {await work;return;}
-                    _ready.TrySetResult();
-                    await work;
-                    return;
-                }
-                await LoopbackTransport.RunAsync(room.Name, room.Secret, ip, port, Relay,
-                    linkEvent, peer => { _solo = peer; _ready.TrySetResult(); }, _lifetime.Token,
-                    host ? null : () => Volatile.Read(ref _allowed), verifyRoute: true, nodeToken: Token, discovered: links[0].Endpoint.Discovered);
+                _ready.TrySetCanceled();
+                throw new OperationCanceledException();
             }
-            catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
-            catch (Exception e) { _ready.TrySetException(e); throw; }
-            finally { _ready.TrySetCanceled(); }
-        });
+            if (_run is not null)
+                throw new InvalidOperationException("TransportSession already started.");
+            CancellationToken lifeToken = _lifetime.Token;
+            run = Task.Run(async () =>
+            {
+                try
+                {
+                    if (bond)
+                    {
+                        Bond = new BondTransport(host, port, room.Name, room.Secret, Token, links, () => Volatile.Read(ref _allowed), linkEvent, latencyFirst);
+                        var work = Bond.Run(redundant, lifeToken);
+                        if (await Task.WhenAny(Bond.Ready, work) == work) { await work; return; }
+                        _ready.TrySetResult();
+                        await work;
+                        return;
+                    }
+                    await LoopbackTransport.RunAsync(room.Name, room.Secret, ip, port, Relay,
+                        linkEvent, peer => { _solo = peer; _ready.TrySetResult(); }, lifeToken,
+                        host ? null : () => Volatile.Read(ref _allowed), verifyRoute: true, nodeToken: Token, discovered: links[0].Endpoint.Discovered);
+                }
+                catch (OperationCanceledException) when (lifeToken.IsCancellationRequested) { }
+                catch (Exception e) { _ready.TrySetException(e); throw; }
+                finally { _ready.TrySetCanceled(); }
+            });
+            _run = run;
+        }
         // Observe exceptional completion even after the game stops the lease.
-        _ = _run.ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted |
+        _ = run.ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted |
           TaskContinuationOptions.ExecuteSynchronously);
-        await _ready.Task.WaitAsync(TimeSpan.FromSeconds(16),token);
+        await _ready.Task.WaitAsync(token);
     }
 
     internal EasyTierHudSnapshot Snapshot(EasyTierHudEndpoint endpoint)
@@ -59,6 +81,7 @@ internal sealed class TransportSession(EasyTierRoom room, bool host, uint ip, us
         var physical=Bond?.Links ?? [(Relay,peer)];
         var active=physical.Where(x=>x.Peer.LinkReady && x.Peer.RelayId!=0).ToArray();
         var names=active.GroupBy(x=>x.Peer.RelayId).ToDictionary(g=>g.Key,g=>g.First().Uri.Authority);
+        var seenIds = new HashSet<uint> { peer.Id };
         var rows = new List<EasyTierHudPeer>
         {
             new(peer.Id,endpoint.Hostname,endpoint.SteamId,0,endpoint.Token,Ip(peer.VirtualIp),true,false,0,0,null,
@@ -67,13 +90,17 @@ internal sealed class TransportSession(EasyTierRoom room, bool host, uint ip, us
             { ManagedDetail=Bond is null?null:$"双发 {Bond.RedundantPackets} · 去重 {Bond.DuplicatesBeforeEnet} · 本地队列丢弃 {Bond.Drops}" }
         };
         foreach(var (uri,link) in active.DistinctBy(x=>x.Peer.RelayId))
+        {
+            if (!seenIds.Add(link.RelayId)) continue;
             rows.Add(new(link.RelayId,uri.IsDefaultPort?uri.Host:uri.Authority,0,0,null,null,false,true,link.RelayId,1,
                 link.LastRttMs<0?null:link.LastRttMs,(ulong)link.RelayRx,(ulong)link.RelayTx,
                 (ulong)link.RelayRxBytes,(ulong)link.RelayTxBytes) {Tunnel=uri.Scheme,ManagedDetail=$"重拨 {link.Reconnects} · 拒收 {link.Rejected}"});
+        }
         foreach(var paths in active.OrderByDescending(x=>ReferenceEquals(x.Peer,peer))
             .SelectMany(x=>x.Peer.Routes.Select(route=>(x.Peer.RelayId,Route:route))).GroupBy(x=>x.Route.Id))
         {
             var (via,route)=paths.First();
+            if (!seenIds.Add(route.Id)) continue;
             string ip=Ip(route.Ip);
             string display=EasyTierHudIdentity.Clean(route.Name??"",55);
             string? token=EasyTierHudIdentity.IsToken(display)?display:null;
@@ -103,9 +130,24 @@ internal sealed class TransportSession(EasyTierRoom room, bool host, uint ip, us
 
     internal void Stop()
     {
-        if (Interlocked.Exchange(ref _stop,1)!=0) return;
-        var cancelled = _lifetime.CancelAsync();
-        _ = Task.WhenAll(cancelled,Completion).ContinueWith(t => { _ = t.Exception; _lifetime.Dispose(); },
-            TaskContinuationOptions.ExecuteSynchronously);
+        Task? run;
+        lock (_lifeGate)
+        {
+            if (_stopped) return;
+            _stopped = true;
+            run = _run;
+        }
+        Task cancelled = _lifetime.CancelAsync();
+        Task cleanup = run is null ? cancelled : Task.WhenAll(cancelled, run);
+        _ = cleanup.ContinueWith(t =>
+        {
+            _ = t.Exception;
+            lock (_lifeGate)
+            {
+                if (_disposed) return;
+                _disposed = true;
+            }
+            _lifetime.Dispose();
+        }, TaskContinuationOptions.ExecuteSynchronously);
     }
 }

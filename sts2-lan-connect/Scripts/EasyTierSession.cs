@@ -1,13 +1,11 @@
 using MegaCrit.Sts2.Core.Multiplayer;
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -346,7 +344,7 @@ internal static class EasyTierSession
             if (!ReferenceEquals(_lease, lease) || _stopping)
                 throw new OperationCanceledException("远程联机已取消。");
             if (_process is null || _process.HasExited)
-                throw new InvalidOperationException("EasyTier 进程已退出。");
+                throw new InvalidOperationException("EasyTier 联机服务已停止。");
             if (lease.EnetPath is { IsRunning: false })
                 throw new InvalidOperationException("EasyTier 本地 ENet 转发已退出。");
         }
@@ -456,14 +454,53 @@ internal static class EasyTierSession
         return relays.OrderByDescending(r=>RelayKey(r.Uri)==relayKey).Take(16).ToArray();
     }
 
+    private static bool IsStoppingCurrent(Lease lease)
+    {
+        lock (Gate) return !ReferenceEquals(_lease, lease) || _stopping;
+    }
+
+    private static bool IsStartupTransportError(Exception ex) =>
+        ex is SocketException or IOException or OperationCanceledException or TimeoutException
+            or InvalidDataException or System.Net.WebSockets.WebSocketException;
+
+    internal static InvalidOperationException ClassifyStartupFailure(Exception? error, bool host, EasyTierRoom room, bool relayConnected)
+    {
+        string tag = room.CheckTag();
+        if (host)
+        {
+            return error is OperationCanceledException or TimeoutException
+                ? new InvalidOperationException($"连接已启用的中继节点超时（核对号 {tag}）。请检查网络或在「EasyTier 节点设置」中切换可用节点后重试。", error)
+                : new InvalidOperationException($"没有连上任何已启用的 TCP/UDP/WSS 中继（核对号 {tag}）。请检查网络或在「EasyTier 节点设置」中启用可用节点后重试。", error);
+        }
+        if (error is OperationCanceledException or TimeoutException)
+        {
+            return relayConnected
+                ? new InvalidOperationException($"未找到房主的 EasyTier 路由（核对号 {tag}）。请确认房主仍在房间，并与房主核对当前大厅显示的号码。如果号码相同仍找不到路由，房主可以退出大厅后选「换新房间码续局」，再私下发送新码。", error)
+                : new InvalidOperationException($"连接中继节点超时（核对号 {tag}）。请检查网络连接与「EasyTier 节点设置」，确认节点可用后重试。", error);
+        }
+        return new InvalidOperationException($"连接中继节点失败（核对号 {tag}）。请检查网络连接、防火墙或「EasyTier 节点设置」后重试。", error);
+    }
+
     internal static async Task<Lease> StartAsync(EasyTierRoom room, bool host, bool quickReload = false,
         EasyTierConnectProgress.Operation? progress = null)
     {
         CancellationToken token = progress?.Token ?? CancellationToken.None;
         token.ThrowIfCancellationRequested();
         if (quickReload && AdoptQuickReload(room, host) is { } held) return held;
-        var selection = EasyTierPeerCatalog.LoadCurrent(ModDirectory);
-        ushort port = host ? LanConnectConstants.DefaultPort : ReserveUdpPort();
+        EasyTierPeerSelection selection;
+        try { selection = EasyTierPeerCatalog.LoadCurrent(ModDirectory); }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            throw new InvalidOperationException("无法读取 EasyTier 节点设置。请在「EasyTier 节点设置」中检查并重新保存。", ex);
+        }
+        // Fail before allocating ports or launching transport when the player explicitly disabled all remote nodes.
+        if (selection.Enabled.Length == 0) throw new EasyTierNodesNotConfiguredException();
+        ushort port;
+        try { port = host ? LanConnectConstants.DefaultPort : ReserveUdpPort(); }
+        catch (SocketException ex)
+        {
+            throw new InvalidOperationException("无法分配本地 UDP 转发端口。请检查本机防火墙或端口占用后重试。", ex);
+        }
         var lease = new Lease(port, room, host) { Progress = progress };
         lock (Gate)
         {
@@ -471,103 +508,159 @@ internal static class EasyTierSession
             if (_lease is not null) throw new InvalidOperationException("已有远程联机网络。");
             _lease = lease;
             lease.Diagnostic = EasyTierDiagnostics.Begin(host);
+            EasyTierDiagnostics.Note(lease.Diagnostic, $"easy.room.check tag={room.CheckTag()}");
+            EasyTierDiagnostics.Note(lease.Diagnostic, $"easy.route_policy mode={(selection.LatencyFirst ? "latency_first" : "shortest_hop")}");
         }
         try
         {
-            var resolved = await ManagedProof.RelayDiscovery.Resolve(selection.Enabled,token);
+            if (!host && room.RelayKey is null)
+                throw new InvalidOperationException("请向房主索取新版房间码。");
+            if (!host)
+                progress?.AdvanceGuest(EasyTierConnectProgress.Stage.GuestRelays);
+            var resolved = await ManagedProof.RelayDiscovery.Resolve(selection.Enabled, token);
             token.ThrowIfCancellationRequested();
+            if (IsStoppingCurrent(lease))
+                throw new OperationCanceledException("远程联机已取消。");
             ManagedProof.RelayDiscovery.Endpoint[][] options;
-            bool reuse=room.RelayKey is not null;
-            if(host && !reuse)
+            bool reuse = room.RelayKey is not null;
+            if (host && !reuse)
             {
-                var ordered=resolved.DistinctBy(e=>RelayKey(e.Uri)).Take(16).ToArray();
-                if(ordered.Length==0) throw new EasyTierNodesNotConfiguredException();
-                var available=ordered.ToList();
-                var groups=new List<ManagedProof.RelayDiscovery.Endpoint[]>();
-                string RelayHost(ManagedProof.RelayDiscovery.Endpoint e)=>e.Uri.IsLoopback?e.Uri.Authority:e.Uri.IdnHost;
-                while(available.Count>0)
+                var ordered = resolved.DistinctBy(e => RelayKey(e.Uri)).Take(16).ToArray();
+                if (ordered.Length == 0) throw new EasyTierNodesNotConfiguredException();
+                var available = ordered.ToList();
+                var groups = new List<ManagedProof.RelayDiscovery.Endpoint[]>();
+                string RelayHost(ManagedProof.RelayDiscovery.Endpoint e) => e.Uri.IsLoopback ? e.Uri.Authority : e.Uri.IdnHost;
+                while (available.Count > 0)
                 {
-                    var group=new List<ManagedProof.RelayDiscovery.Endpoint>{available[0]};
+                    var group = new List<ManagedProof.RelayDiscovery.Endpoint> { available[0] };
                     available.RemoveAt(0);
-                    var names=new HashSet<string>([RelayHost(group[0])],StringComparer.OrdinalIgnoreCase);
-                    int limit=selection.ExpandedRelayPool?4:2;
-                    for(int i=0;i<available.Count && group.Count<limit;)
+                    var names = new HashSet<string>([RelayHost(group[0])], StringComparer.OrdinalIgnoreCase);
+                    int limit = selection.ExpandedRelayPool ? 4 : 2;
+                    for (int i = 0; i < available.Count && group.Count < limit;)
                     {
-                        if(!names.Add(RelayHost(available[i]))) { i++; continue; }
+                        if (!names.Add(RelayHost(available[i]))) { i++; continue; }
                         group.Add(available[i]); available.RemoveAt(i);
                     }
                     groups.Add(group.ToArray());
                 }
-                options=groups.ToArray();
+                options = groups.ToArray();
             }
             else
             {
-                if(room.RelayKey is null) throw new InvalidOperationException("请向房主索取新版房间码。");
-                var keys=room.RelayKeys;
-                var match=resolved.Where(e=>keys.Contains(RelayKey(e.Uri)))
-                    .DistinctBy(e=>RelayKey(e.Uri)).OrderBy(e=>Array.IndexOf(keys,RelayKey(e.Uri))).ToArray();
-                if(match.Length==0) throw new InvalidOperationException(host
+                if (room.RelayKey is null) throw new InvalidOperationException("请向房主索取新版房间码。");
+                var keys = room.RelayKeys;
+                var match = resolved.Where(e => keys.Contains(RelayKey(e.Uri)))
+                    .DistinctBy(e => RelayKey(e.Uri)).OrderBy(e => Array.IndexOf(keys, RelayKey(e.Uri))).ToArray();
+                if (match.Length == 0) throw new InvalidOperationException(host
                     ? "旧房间码的中继不在本机当前节点列表。请恢复原节点，或选择更新房间码后重开续局；游戏存档不受影响。"
                     : "当前节点列表没有匹配这个房间码的中继。请核对双方节点设置，或向房主索取新房间码。");
-                options=[match];
+                options = [match];
             }
-            Exception? failure=null;
-            foreach(var candidates in options)
+            Exception? failure = null;
+            foreach (var candidates in options)
             {
                 token.ThrowIfCancellationRequested();
-                string[] keys=reuse?room.RelayKeys:candidates.Select(r=>RelayKey(r.Uri)).ToArray();
-                bool useNewSingle=keys.Length==1 && (room.BondSingle || host && !reuse);
-                bool bond=keys.Length>1 || useNewSingle;
-                var links=candidates.Select(r=>(Array.IndexOf(keys,RelayKey(r.Uri))+":"+RelayKey(r.Uri),r)).ToArray();
-                var managed = new TransportSession(room,host,host?ManagedProof.LoopbackTransport.HostIp:0,port,
-                    links,bond,selection.RedundantGamePackets,selection.LatencyFirst,message =>
+                if (IsStoppingCurrent(lease))
+                    throw new OperationCanceledException("远程联机已取消。");
+                string[] keys = reuse ? room.RelayKeys : candidates.Select(r => RelayKey(r.Uri)).ToArray();
+                bool useNewSingle = keys.Length == 1 && (room.BondSingle || host && !reuse);
+                bool bond = keys.Length > 1 || useNewSingle;
+                var links = candidates.Select(r => (Array.IndexOf(keys, RelayKey(r.Uri)) + ":" + RelayKey(r.Uri), r)).ToArray();
+                bool relayConnected = false;
+                var managed = new TransportSession(room, host, host ? ManagedProof.LoopbackTransport.HostIp : 0, port,
+                    links, bond, selection.RedundantGamePackets, selection.LatencyFirst, message =>
                 {
-                    if (message.StartsWith("relay link interrupted",StringComparison.Ordinal))
-                        EasyTierDiagnostics.Note(lease.Diagnostic,"managed.relay.interrupted");
-                    else if (message.StartsWith("relay transport reopened",StringComparison.Ordinal))
-                        EasyTierDiagnostics.Note(lease.Diagnostic,"managed.relay.reopened");
-                },selection.DirectEnabled);
+                    if (!host && (message.StartsWith("handshake ", StringComparison.Ordinal) ||
+                        message.StartsWith("address request", StringComparison.Ordinal) ||
+                        message.StartsWith("managed IPv4 assigned", StringComparison.Ordinal)))
+                    {
+                        Volatile.Write(ref relayConnected, true);
+                        progress?.AdvanceGuest(EasyTierConnectProgress.Stage.GuestRoute);
+                        LanQuickReloadProgress.NoteGuestRoute(room, localReady: true, enteringHandshake: false);
+                    }
+                    else if (message.StartsWith("relay link interrupted", StringComparison.Ordinal))
+                        EasyTierDiagnostics.Note(lease.Diagnostic, "managed.relay.interrupted");
+                    else if (message.StartsWith("relay transport reopened", StringComparison.Ordinal))
+                        EasyTierDiagnostics.Note(lease.Diagnostic, "managed.relay.reopened");
+                }, selection.DirectEnabled);
                 lock (Gate)
                 {
-                    if (!ReferenceEquals(lease,_lease)) throw new OperationCanceledException();
-                    _process=managed;
+                    if (!ReferenceEquals(lease, _lease) || _stopping)
+                    {
+                        managed.Stop();
+                        throw new OperationCanceledException("远程联机已取消。");
+                    }
+                    _process = managed;
                 }
-                using var attempt=CancellationTokenSource.CreateLinkedTokenSource(token);
-                attempt.CancelAfter(TimeSpan.FromSeconds(host?5:24));
+                using var attempt = CancellationTokenSource.CreateLinkedTokenSource(token);
+                attempt.CancelAfter(TimeSpan.FromSeconds(host ? 5 : 24));
                 try { await managed.Start(attempt.Token); }
-                catch(Exception ex) when(host&&!token.IsCancellationRequested &&
-                    ex is (SocketException or IOException or OperationCanceledException or TimeoutException or InvalidDataException or System.Net.WebSockets.WebSocketException))
+                catch (Exception) when (token.IsCancellationRequested || IsStoppingCurrent(lease))
                 {
-                    failure=ex;
-                    lock(Gate) if(ReferenceEquals(_process,managed)) _process=null;
                     managed.Stop();
-                    try { await managed.Completion; } catch {}
+                    throw new OperationCanceledException("远程联机已取消。");
+                }
+                catch (Exception ex) when (host && IsStartupTransportError(ex))
+                {
+                    failure = ex;
+                    lock (Gate) if (ReferenceEquals(_process, managed)) _process = null;
+                    managed.Stop();
+                    try { await managed.Completion; } catch { }
                     continue;
                 }
-                lock(Gate)
+                catch (Exception ex) when (!host && IsStartupTransportError(ex))
+                {
+                    managed.Stop();
+                    throw ClassifyStartupFailure(ex, host: false, room, Volatile.Read(ref relayConnected));
+                }
+                lock (Gate)
                 {
                     EnsureCurrent(lease);
                     if (host)
                     {
-                        room.RelayKey=keys[0]; room.BackupKey=keys.ElementAtOrDefault(1); room.BondSingle=useNewSingle;
-                        room.ExtraKeys=keys.Length>2?string.Join(".",keys.Skip(2)):null;
+                        room.RelayKey = keys[0]; room.BackupKey = keys.ElementAtOrDefault(1); room.BondSingle = useNewSingle;
+                        room.ExtraKeys = keys.Length > 2 ? string.Join(".", keys.Skip(2)) : null;
                     }
-                    var steamId=SteamInitializer.Initialized ? SteamUser.GetSteamID().m_SteamID : 0UL;
+                    var steamId = SteamInitializer.Initialized ? SteamUser.GetSteamID().m_SteamID : 0UL;
                     EasyTierHudEndpoint ep = null!;
-                    ep = new EasyTierHudEndpoint(0,"",managed.Token,EasyTierHudIdentity.Clean(Environment.MachineName,55),steamId,candidates.Length,false,selection.RecoveryGrace)
+                    ep = new EasyTierHudEndpoint(0, "", managed.Token, EasyTierHudIdentity.Clean(Environment.MachineName, 55), steamId, candidates.Length, selection.LatencyFirst, selection.RecoveryGrace)
                         { ManagedSnapshot = () => managed.Snapshot(ep) };
                     _hudEndpoint = ep;
+                    if (lease.Diagnostic is { } diagnostic)
+                        EasyTierDiagnostics.Attach(diagnostic, ep);
                     if (!host)
                     {
-                        lease.EnetPath = new EasyTierEnetMtu(port);
-                        managed.SourcePort = lease.EnetPath.Port;
+                        try
+                        {
+                            lease.EnetPath = new EasyTierEnetMtu(port);
+                            managed.SourcePort = lease.EnetPath.Port;
+                        }
+                        catch (SocketException ex)
+                        {
+                            throw new InvalidOperationException("无法启动本地 ENet UDP 转发。请检查本机防火墙或端口占用后重试。", ex);
+                        }
                     }
                 }
+                if (!host)
+                {
+                    LanQuickReloadProgress.NoteGuestRoute(room, localReady: true, enteringHandshake: true);
+                    EasyTierDiagnostics.Note(lease.Diagnostic, $"easy.enet_datagram_limit configured={EasyTierEnetMtu.DatagramMtu}");
+                }
+                EasyTierDiagnostics.Note(lease.Diagnostic, "easy.ready");
+                if (host) EasyTierDiagnostics.ObserveHostBootstrap(lease.Diagnostic);
                 return lease;
             }
-            throw new IOException("没有连上任何已启用的 TCP/UDP/WSS 中继。",failure);
+            if (token.IsCancellationRequested || IsStoppingCurrent(lease))
+                throw new OperationCanceledException("远程联机已取消。");
+            throw ClassifyStartupFailure(failure, host: true, room, relayConnected: false);
         }
-        catch { Stop(lease); throw; }
+        catch (Exception ex)
+        {
+            EasyTierDiagnostics.Note(lease.Diagnostic,
+                $"easy.start.failed kind={(ex is OperationCanceledException ? "cancelled" : "startup_or_timeout")}");
+            Stop(lease);
+            throw;
+        }
     }
 
     internal static void Stop()
@@ -640,6 +733,7 @@ internal static class EasyTierSession
         _stopping = false;
         lease?.EnetPath?.Dispose();
         if (lease is not null) lease.EnetPath = null;
+        if (lease?.Diagnostic is { } diagnostic) EasyTierDiagnostics.End(diagnostic, 0);
         child?.Stop();
     }
 

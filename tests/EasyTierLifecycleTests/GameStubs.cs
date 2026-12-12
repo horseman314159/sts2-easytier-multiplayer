@@ -3,23 +3,109 @@ namespace MegaCrit.Sts2.Core.Entities.Multiplayer
 {
     public enum NetError { Quit, Timeout }
     public readonly record struct NetErrorInfo(NetError Reason, bool SelfInitiated = false) { public NetError GetReason() => Reason; }
-}
-namespace MegaCrit.Sts2.Core.Multiplayer.Game
-{
-    using MegaCrit.Sts2.Core.Entities.Multiplayer;
-    public interface INetClientGameService : INetGameService {}
-    public interface INetGameService
+    public struct NetClientData
     {
-        event Action<NetErrorInfo>? Disconnected;
-        bool IsConnected { get; }
-        void Disconnect(NetError reason, bool now = false);
+        public ulong peerId;
+        public bool readyForBroadcasting;
+    }
+}
+namespace MegaCrit.Sts2.Core.Runs
+{
+    public sealed class RunManager
+    {
+        public static RunManager? Instance { get; set; }
+        public bool IsInProgress { get; set; }
     }
 }
 namespace MegaCrit.Sts2.Core.Logging
 {
+    public enum LogLevel { Debug, Info, Warn, Error }
     public static class Log
     {
         public static void Warn(string text) => Console.Error.WriteLine(text);
+    }
+}
+namespace MegaCrit.Sts2.Core.Multiplayer.Transport
+{
+    public enum NetTransferMode { Reliable, Unreliable }
+}
+namespace MegaCrit.Sts2.Core.Multiplayer.Serialization
+{
+    using MegaCrit.Sts2.Core.Logging;
+    using MegaCrit.Sts2.Core.Multiplayer.Transport;
+
+    public sealed class PacketWriter
+    {
+        public void WriteByte(byte value, int bits) { }
+        public void WriteULong(ulong value, int bits) { }
+    }
+
+    public sealed class PacketReader
+    {
+        public byte ReadByte(int bits) => 0;
+        public ulong ReadULong(int bits) => 0;
+    }
+
+    public interface INetMessage
+    {
+        bool ShouldBroadcast { get; }
+        bool ShouldBuffer { get; }
+        NetTransferMode Mode { get; }
+        LogLevel LogLevel { get; }
+        void Serialize(PacketWriter writer);
+        void Deserialize(PacketReader reader);
+    }
+}
+namespace MegaCrit.Sts2.Core.Multiplayer.Game
+{
+    using MegaCrit.Sts2.Core.Entities.Multiplayer;
+    using MegaCrit.Sts2.Core.Multiplayer.Serialization;
+
+    public delegate void MessageHandlerDelegate<in T>(T message, ulong senderId);
+
+    public interface INetClientGameService : INetGameService { }
+    public interface INetGameService
+    {
+        event Action<NetErrorInfo>? Disconnected;
+        bool IsConnected { get; }
+        ulong NetId => 0;
+        void Disconnect(NetError reason, bool now = false);
+        void RegisterMessageHandler<T>(MessageHandlerDelegate<T> handler) where T : INetMessage { }
+        void UnregisterMessageHandler<T>(MessageHandlerDelegate<T> handler) where T : INetMessage { }
+        void SendMessage<T>(T message) where T : INetMessage { }
+    }
+
+    public sealed class NetHostGameService : INetGameService
+    {
+        public event Action<NetErrorInfo>? Disconnected;
+        public bool IsConnected { get; set; }
+        public ulong NetId => 1;
+        public List<NetClientData> ConnectedPeers { get; } = [];
+        public void Disconnect(NetError reason, bool now = false)
+        {
+            IsConnected = false;
+            Disconnected?.Invoke(new(reason, SelfInitiated: true));
+        }
+        public void RegisterMessageHandler<T>(MessageHandlerDelegate<T> handler) where T : INetMessage { }
+        public void UnregisterMessageHandler<T>(MessageHandlerDelegate<T> handler) where T : INetMessage { }
+        public void SendMessage<T>(T message) where T : INetMessage { }
+        public void SendMessage<T>(T message, ulong peerId) where T : INetMessage { }
+    }
+
+    public sealed class NetClientGameService : INetClientGameService
+    {
+        public event Action<NetErrorInfo>? Disconnected;
+        public bool IsConnected { get; set; }
+        public ulong NetId { get; set; } = 2;
+        public ulong HostNetId { get; set; } = 1;
+        public void Disconnect(NetError reason, bool now = false)
+        {
+            IsConnected = false;
+            Disconnected?.Invoke(new(reason, SelfInitiated: true));
+        }
+        public void RegisterMessageHandler<T>(MessageHandlerDelegate<T> handler) where T : INetMessage { }
+        public void UnregisterMessageHandler<T>(MessageHandlerDelegate<T> handler) where T : INetMessage { }
+        public void SendMessage<T>(T message) where T : INetMessage { }
     }
 }
 namespace Steamworks

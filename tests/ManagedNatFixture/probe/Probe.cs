@@ -349,9 +349,12 @@ public partial class Probe : Node, IStartRunLobbyListener, ILoadRunLobbyListener
 
     Type Resume=>_session.Assembly.GetType("Sts2LanConnect.Scripts.EasyTierResumeLobby",true)!;
     Type Rooms=>_session.Assembly.GetType("Sts2LanConnect.Scripts.EasyTierRememberedRooms",true)!;
+    private const string ColdVaultFile = "remembered-rooms-managed-vault-v1.txt";
+    private const string ColdVaultPassphrase = "fixture-vault-passphrase-020";
     async Task Cold(Assembly mod)
     {
         bool host=Env("FIX_ROLE")=="host";
+        Rooms.GetMethod("ChangePersistence",F)!.Invoke(null,[true,ColdVaultPassphrase]);
         var stored=Rooms.GetProperty("Current",F)!.GetValue(null)!;
         if(host)
         {
@@ -384,8 +387,8 @@ public partial class Probe : Node, IStartRunLobbyListener, ILoadRunLobbyListener
             Check(message.HasValue && _client!.NetId==GuestId,"guest received native load response with prior seat after restart");
             Signal("cold-client-joined");
             await Wait(()=>Seen("cold-complete"),"cold host sees same original seat");
-            Rooms.GetMethod("ChangePersistence",F)!.Invoke(null,[false]);
-            Check(!ModStorage.For("sts2_lan_connect").Exists("remembered-rooms-managed-v1.json"),
+            Rooms.GetMethod("ChangePersistence",F)!.Invoke(null,[false,""]);
+            Check(!ModStorage.For("sts2_lan_connect").Exists(ColdVaultFile),
                 "turning off persistence deletes saved room code");
             Signal("cold-prune");
             Static("DisconnectAndStop",lease);
@@ -455,8 +458,9 @@ public partial class Probe : Node, IStartRunLobbyListener, ILoadRunLobbyListener
         var run=Checkpoint();
         if(Env("FIX_COLD")=="1")
         {
+            Rooms.GetMethod("ChangePersistence",F)!.Invoke(null,[true,ColdVaultPassphrase]);
             Resume.GetMethod("RememberHostedRoom",F)!.Invoke(null,[_room,run,2]);
-            Check(ModStorage.For("sts2_lan_connect").Exists("remembered-rooms-managed-v1.json"),
+            Check(ModStorage.For("sts2_lan_connect").Exists(ColdVaultFile),
                 "host checkpoint room persisted with explicit opt-in");
         }
         var loaded=new LoadRunLobby(h,this,run);
@@ -592,8 +596,9 @@ public partial class Probe : Node, IStartRunLobbyListener, ILoadRunLobbyListener
               run.Players.All(x=>x.CurrentHp==21),"native load response preserves seed, IDs and HP");
         if(Env("FIX_COLD")=="1")
         {
+            Rooms.GetMethod("ChangePersistence",F)!.Invoke(null,[true,ColdVaultPassphrase]);
             Rooms.GetMethod("RememberGuest",F)!.Invoke(null,[_room]);
-            Check(ModStorage.For("sts2_lan_connect").Exists("remembered-rooms-managed-v1.json"),
+            Check(ModStorage.For("sts2_lan_connect").Exists(ColdVaultFile),
                 "guest room persisted with explicit opt-in");
         }
         Signal("resumed");

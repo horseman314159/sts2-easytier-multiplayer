@@ -306,7 +306,7 @@ internal static class EasyTierDiagnostics
                 var links = snapshot.Peers.Where(p => !p.Local && p.Hops == 1).ToArray();
                 var target = snapshot.Peers.FirstOrDefault(p => !p.Local && p.Ip == EasyTierRoom.HostIp);
                 if (!ReferenceEquals(Volatile.Read(ref _active), a)) return;
-                foreach (var p in snapshot.Peers.Where(p => !p.Local && !p.Public && p.Hops > 0 &&
+                foreach (var p in snapshot.Peers.Where(p => !p.Local && !p.Public && (p.Hops > 0 || p.ManagedFirstHop) &&
                     (p.Ip == EasyTierRoom.HostIp || p.Token is not null)))
                 {
                     var via = p.Hops == 1 ? p : links.FirstOrDefault(hop => hop.Id == p.NextHop);
@@ -323,8 +323,8 @@ internal static class EasyTierDiagnostics
                 Volatile.Write(ref a.LastRelayCount, publicCount);
                 Volatile.Write(ref a.LastHostHops, target?.Hops ?? -1);
                 string kinds = string.Join(",", links.Select(p => Protocol(p.Tunnel)).Distinct().Order());
-                int directPlayers = snapshot.Peers.Count(p => !p.Local && p.Token is not null && p.Hops == 1);
-                int relayedPlayers = snapshot.Peers.Count(p => !p.Local && p.Token is not null && p.Hops > 1);
+                int directPlayers = snapshot.Peers.Count(p => !p.Local && !p.Public && p.Token is not null && p.Hops == 1);
+                int relayedPlayers = snapshot.Peers.Count(p => !p.Local && !p.Public && p.Token is not null && (p.Hops > 1 || p.ManagedFirstHop));
                 ulong rx = links.Aggregate(0UL, (sum, p) => sum + (p.RxPackets ?? 0));
                 ulong tx = links.Aggregate(0UL, (sum, p) => sum + (p.TxPackets ?? 0));
                 int rtt = target?.LinkMs is double ms && ms >= 0 && ms <= 60000 ? (int)Math.Round(ms) : -1;
@@ -344,9 +344,11 @@ internal static class EasyTierDiagnostics
         return true;
     }
 
-    private static string Protocol(string? raw)
+    internal static string Protocol(string? raw)
     {
         if (raw is null || raw.Length > 32) return "unknown";
+        if (raw == "P2P UDP") return "p2p_udp";
+        if (raw == "P2P UDP/IPv6") return "p2p_udp_ipv6";
         string[] parts = raw.Split('-');
         return parts.All(p => p is "tcp" or "udp" or "ws" or "wss" or "quic" or "wg" or "faketcp" or "txt" or "srv" or "https" or "ring")
             ? raw : "other";
@@ -371,23 +373,89 @@ internal static class EasyTierDiagnostics
         await done.Task.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
     }
 
+    private static void SafeDispose(ref StreamWriter? writer, ref string? openPath)
+    {
+        StreamWriter? current = writer;
+        writer = null;
+        openPath = null;
+        if (current is null) return;
+        try { current.Dispose(); }
+        catch { /* Best-effort cleanup: never let a failed flush/close terminate the log worker. */ }
+    }
+
     private static async Task WriteLogAsync()
     {
-        await foreach (var entry in LogQueue.Reader.ReadAllAsync().ConfigureAwait(false))
+        var reader = LogQueue.Reader;
+        var batch = new List<LogEntry>(32);
+        while (await reader.WaitToReadAsync().ConfigureAwait(false))
         {
-            if (entry.Flush is { } flush) { flush.TrySetResult(); continue; }
+            batch.Clear();
+            while (reader.TryRead(out var item))
+            {
+                batch.Add(item);
+                if (batch.Count >= 64) break;
+            }
+
+            StreamWriter? writer = null;
+            string? openPath = null;
+            long writtenBytes = 0;
             try
             {
-                string file = entry.Path;
-                Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-                if (new FileInfo(file) is { Exists: true, Length: >= FileLimit })
-                    File.Move(file, file + ".1", overwrite: true);
-                using var writer = File.AppendText(file);
-                if (Interlocked.Exchange(ref _opened, 1) == 0)
-                    writer.WriteLine($"{DateTime.UtcNow:O} version={typeof(EasyTierDiagnostics).Assembly.GetName().Version?.ToString(3) ?? "unknown"} diagnostic.begin os={(OperatingSystem.IsWindows() ? "windows" : "linux")} session={Guid.NewGuid():N}");
-                writer.WriteLine(entry.Line);
+                foreach (var entry in batch)
+                {
+                    if (entry.Flush is { } flush)
+                    {
+                        try { writer?.Flush(); }
+                        catch { SafeDispose(ref writer, ref openPath); }
+                        finally { flush.TrySetResult(); }
+                        continue;
+                    }
+                    try
+                    {
+                        string file = entry.Path;
+                        bool rotate = writer is not null && string.Equals(openPath, file, StringComparison.Ordinal) && writtenBytes >= FileLimit;
+                        if (writer is null || !string.Equals(openPath, file, StringComparison.Ordinal) || rotate)
+                        {
+                            SafeDispose(ref writer, ref openPath);
+                            if (Path.GetDirectoryName(file) is { Length: > 0 } dir)
+                                Directory.CreateDirectory(dir);
+                            var info = new FileInfo(file);
+                            if (info.Exists && info.Length >= FileLimit)
+                            {
+                                File.Move(file, file + ".1", overwrite: true);
+                                writtenBytes = 0;
+                            }
+                            else
+                            {
+                                writtenBytes = info.Exists ? info.Length : 0;
+                            }
+                            writer = File.AppendText(file);
+                            openPath = file;
+                        }
+                        if (Interlocked.Exchange(ref _opened, 1) == 0)
+                        {
+                            string header = $"{DateTime.UtcNow:O} version={typeof(EasyTierDiagnostics).Assembly.GetName().Version?.ToString(3) ?? "unknown"} diagnostic.begin os={(OperatingSystem.IsWindows() ? "windows" : "linux")} session={Guid.NewGuid():N}";
+                            writer.WriteLine(header);
+                            writtenBytes += header.Length + 2;
+                        }
+                        writer.WriteLine(entry.Line);
+                        writtenBytes += entry.Line.Length + 2;
+                    }
+                    catch
+                    {
+                        /* Diagnostics are best effort. Never block or interrupt native networking. */
+                        SafeDispose(ref writer, ref openPath);
+                    }
+                }
             }
-            catch { /* Diagnostics are best effort. Never block or interrupt native networking. */ }
+            catch
+            {
+                /* Never allow any unexpected exception to terminate the background writer loop. */
+            }
+            finally
+            {
+                SafeDispose(ref writer, ref openPath);
+            }
         }
     }
 

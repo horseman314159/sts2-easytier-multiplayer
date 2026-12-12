@@ -10,7 +10,6 @@
     <Compile Include="../../sts2-lan-connect/Scripts/EasyTierGraphCamera.cs" Link="EasyTierGraphCamera.cs"/>
     <Compile Include="../../sts2-lan-connect/Scripts/EasyTierHudText.cs" Link="EasyTierHudText.cs"/>
     <Compile Include="../../sts2-lan-connect/Scripts/EasyTierHudReader.cs" Link="EasyTierHudReader.cs"/>
-    <Compile Include="../../sts2-lan-connect/Scripts/EasyTierProcessEnvironment.cs" Link="EasyTierProcessEnvironment.cs"/>
     <Compile Include="../../sts2-lan-connect/Scripts/EasyTierHudPollCadence.cs" Link="EasyTierHudPollCadence.cs"/>
   </ItemGroup>
 </Project>

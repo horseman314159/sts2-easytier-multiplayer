@@ -62,7 +62,7 @@ public partial class Probe : Node
     {
         Type? session = null;
         NetHostGameService? h1 = null, h2 = null;
-        System.Diagnostics.Process? sentinel = null;
+        object? transport = null;
         try
         {
             await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
@@ -89,9 +89,12 @@ public partial class Probe : Node
             Heartbeat(a, now, 31, .025f);
             Heartbeat(b, now, 65, .050f);
             Heartbeat(Peer(h1, 403, false), now, 350, .5f);
-            sentinel = System.Diagnostics.Process.Start("/bin/sleep", "45")!;
+            var room = Static("EasyTierRoom", "Create")!;
+            var transportCtor = T("TransportSession").GetConstructors(F).Single();
+            var emptyLinks = Array.CreateInstance(transportCtor.GetParameters()[4].ParameterType.GetElementType()!, 0);
+            transport = transportCtor.Invoke([room, true, 0u, (ushort)0, emptyLinks, false, false, false, new Action<string>(_ => { }), true]);
             var endpoint = New("EasyTierHudEndpoint", 14000, "", "s2hud-" + new string('a', 20), "fixture", 0UL, 4, false, true);
-            session.GetField("_process", F)!.SetValue(null, sentinel);
+            session.GetField("_process", F)!.SetValue(null, transport);
             session.GetField("_hudEndpoint", F)!.SetValue(null, endpoint);
             session.GetField("_hudService", F)!.SetValue(null, h1);
             string token = "s2hud-" + new string('b', 20);
@@ -175,8 +178,7 @@ public partial class Probe : Node
         {
             foreach (string field in new[] { "_process", "_hudService", "_hudEndpoint" })
                 session?.GetField(field, F)?.SetValue(null, null);
-            if (sentinel is { HasExited: false }) sentinel.Kill();
-            sentinel?.Dispose();
+            transport?.GetType().GetMethod("Stop", F)?.Invoke(transport, null);
             h1?.Disconnect(NetError.Quit, true);
             h2?.Disconnect(NetError.Quit, true);
         }

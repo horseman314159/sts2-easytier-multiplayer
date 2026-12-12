@@ -14,8 +14,8 @@
     <Compile Include="../../sts2-lan-connect/Scripts/EasyTierPeerCatalog.cs" Link="EasyTierPeerCatalog.cs"/>
     <Compile Include="../../sts2-lan-connect/Scripts/EasyTierHudIdentity.cs" Link="EasyTierHudIdentity.cs"/>
     <Compile Include="../../sts2-lan-connect/Scripts/EasyTierHudReader.cs" Link="EasyTierHudReader.cs"/>
-    <Compile Include="../../sts2-lan-connect/Scripts/EasyTierProcessEnvironment.cs" Link="EasyTierProcessEnvironment.cs"/>
     <Compile Include="../../sts2-lan-connect/Scripts/EasyTierHudText.cs" Link="EasyTierHudText.cs"/>
     <Compile Include="../../sts2-lan-connect/Scripts/LanConnectConstants.cs" Link="LanConnectConstants.cs"/>
+    <Compile Include="../../sts2-lan-connect/Scripts/ManagedTransport/*.cs" Link="ManagedTransport/%(Filename)%(Extension)"/>
   </ItemGroup>
 </Project>
