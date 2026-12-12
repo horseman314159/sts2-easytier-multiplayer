@@ -32,6 +32,24 @@ internal static class ManagedStun
             !(b[0]==0x20 && b[1]==0x01 && b[2]==0x0d && b[3]==0xb8) &&
             !(b[0]==0x3f && b[1]==0xff && (b[2]&0xf0)==0);
     }
+    private const int SioUdpConnReset = unchecked((int)0x9800000C);
+
+    internal static void DisableUdpConnReset(Socket socket)
+    {
+        if(!OperatingSystem.IsWindows()) return;
+        try { socket.IOControl(SioUdpConnReset,new byte[4],null); }
+        catch(SocketException) {}
+        catch(PlatformNotSupportedException) {}
+        catch(ObjectDisposedException) {}
+    }
+
+    internal static bool IsTransientUdpError(SocketError error) =>
+        error is SocketError.ConnectionReset or SocketError.ConnectionRefused
+            or SocketError.HostUnreachable or SocketError.NetworkUnreachable
+            or SocketError.MessageSize or SocketError.WouldBlock
+            or SocketError.TryAgain or SocketError.Interrupted
+            or SocketError.NoBufferSpaceAvailable;
+
     internal static UdpClient Bind()
     {
         if(Socket.OSSupportsIPv6)
@@ -41,29 +59,47 @@ internal static class ManagedStun
             {
                 dual=new UdpClient(AddressFamily.InterNetworkV6);
                 dual.Client.DualMode=true;
+                DisableUdpConnReset(dual.Client);
                 dual.Client.Bind(new IPEndPoint(IPAddress.IPv6Any,0));
                 return dual;
             }
             catch(SocketException){dual?.Dispose();}
             catch(PlatformNotSupportedException){dual?.Dispose();}
         }
-        return new UdpClient(new IPEndPoint(IPAddress.Any,0));
+        var udp=new UdpClient(AddressFamily.InterNetwork);
+        try
+        {
+            DisableUdpConnReset(udp.Client);
+            udp.Client.Bind(new IPEndPoint(IPAddress.Any,0));
+            return udp;
+        }
+        catch
+        {
+            udp.Dispose();
+            throw;
+        }
     }
     internal static async Task<Result> Discover(UdpClient udp,CancellationToken ct)
     {
         using var budget=CancellationTokenSource.CreateLinkedTokenSource(ct);
         budget.CancelAfter(5600);
         Result first = new(null,0), second = new(null,0), v6 = new(null,0);
+        async Task<Result> Probe(IPEndPoint server)
+        {
+            try { return await Discover(udp,server,budget.Token); }
+            catch(OperationCanceledException) when(!ct.IsCancellationRequested){return new(null,0);}
+            catch(SocketException){return new(null,0);}
+        }
         try
         {
 #if STS2_DIRECT_LAB
             if(FixtureServer is {} fixture)
             {
-                first=await Discover(udp,fixture,budget.Token);
+                first=await Probe(fixture);
                 if(FixtureAlternate is {} fallback && !fallback.Equals(fixture))
-                    second=await Discover(udp,fallback,budget.Token);
+                    second=await Probe(fallback);
                 if(FixtureV6 is {} v6Fixture && udp.Client.AddressFamily==AddressFamily.InterNetworkV6)
-                    v6=await Discover(udp,v6Fixture,budget.Token);
+                    v6=await Probe(v6Fixture);
                 return Merge(first,second,v6);
             }
 #endif
@@ -74,11 +110,12 @@ internal static class ManagedStun
                 .Select(host=>Resolve(host,budget.Token)).ToArray();
             await Task.WhenAll(resolutions);
             var addresses=resolutions.Select(t=>t.Result).OfType<IPEndPoint>().Distinct().ToArray();
-            if(addresses.Length>0) first=await Discover(udp,addresses[0],budget.Token);
-            if(addresses.Length>1) second=await Discover(udp,addresses[1],budget.Token);
-            if(await v6Lookup is {} ipv6) v6=await Discover(udp,ipv6,budget.Token);
+            if(addresses.Length>0) first=await Probe(addresses[0]);
+            if(addresses.Length>1) second=await Probe(addresses[1]);
+            if(await v6Lookup is {} ipv6) v6=await Probe(ipv6);
         }
         catch(OperationCanceledException) when(!ct.IsCancellationRequested){}
+        catch(SocketException){}
         return Merge(first,second,v6);
     }
     private static async Task<IPEndPoint?> Resolve(string name,CancellationToken ct)
@@ -143,7 +180,17 @@ internal static class ManagedStun
                 await udp.SendAsync(request,OnSocket(udp,server),deadline.Token);
                 for(int i=0;i<16;i++)
                 {
-                    var datagram=await udp.ReceiveAsync(deadline.Token);
+                    UdpReceiveResult datagram;
+                    try
+                    {
+                        datagram=await udp.ReceiveAsync(deadline.Token);
+                    }
+                    catch(SocketException e) when(IsTransientUdpError(e.SocketErrorCode))
+                    {
+                        if(e.SocketErrorCode is SocketError.NetworkUnreachable or SocketError.HostUnreachable)
+                            break;
+                        continue;
+                    }
                     var ep=server.Equals(Normalize(datagram.RemoteEndPoint))?Decode(datagram.Buffer,request.AsSpan(8)):null;
                     if(ep?.Address.AddressFamily!=server.Address.AddressFamily)ep=null;
                     if(ep is not null)return new(ep,rejected);
@@ -151,10 +198,26 @@ internal static class ManagedStun
                 }
             }
             catch(OperationCanceledException) when(!life.IsCancellationRequested){}
+            catch(SocketException e) when(e.SocketErrorCode is SocketError.NetworkUnreachable
+                or SocketError.HostUnreachable or SocketError.AddressFamilyNotSupported)
+            {
+                break;
+            }
+            catch(SocketException){}
         }
         return new(null,rejected);
     }
-    private static IPEndPoint? Decode(ReadOnlySpan<byte> data,ReadOnlySpan<byte> id)
+    private static bool IsAllowedBindingAttribute(int type) =>
+        type is 0x0001 // MAPPED-ADDRESS (RFC 3489/5389)
+            or 0x0004  // SOURCE-ADDRESS (RFC 3489)
+            or 0x0005  // CHANGED-ADDRESS (RFC 3489)
+            or 0x0008  // MESSAGE-INTEGRITY (RFC 5389)
+            or 0x000B  // OTHER-ADDRESS (RFC 5780)
+            or 0x001C  // MESSAGE-INTEGRITY-SHA256 (RFC 8489)
+            or 0x0026  // PADDING (RFC 5780)
+            or 0x0027; // RESPONSE-PORT (RFC 5780)
+
+    internal static IPEndPoint? Decode(ReadOnlySpan<byte> data,ReadOnlySpan<byte> id)
     {
         if(data.Length is <20 or >512 || data[0]!=1 || data[1]!=1 ||
            BinaryPrimitives.ReadUInt32BigEndian(data[4..])!=Cookie ||
@@ -162,40 +225,32 @@ internal static class ManagedStun
            BinaryPrimitives.ReadUInt16BigEndian(data[2..])!=data.Length-20 || (data.Length&3)!=0)return null;
         IPEndPoint? candidate=null;
         Span<byte> mixed=stackalloc byte[16];
-        while(data.Length>=20)
+        ReadOnlySpan<byte> attr=data[20..];
+        while(!attr.IsEmpty)
         {
-            // Subsequent iterations use a remaining span positioned at the same
-            // logical 20-byte header offset, so read every attribute once.
-            var remaining=data[20..];
-            if(remaining.IsEmpty)return candidate;
-            ReadOnlySpan<byte> attr=remaining;
-            while(!attr.IsEmpty)
+            if(attr.Length<4)return null;
+            int type=BinaryPrimitives.ReadUInt16BigEndian(attr);
+            int len=BinaryPrimitives.ReadUInt16BigEndian(attr[2..]);
+            int padded=(len+3)&~3;
+            if(attr.Length<4+padded)return null;
+            if(type==0x0020)
             {
-                if(attr.Length<4)return null;
-                int type=BinaryPrimitives.ReadUInt16BigEndian(attr);
-                int len=BinaryPrimitives.ReadUInt16BigEndian(attr[2..]);
-                int padded=(len+3)&~3;
-                if(attr.Length<4+padded)return null;
-                if(type==0x0020)
-                {
-                    if(candidate is not null || len<8 || attr[4]!=0)return null;
-                    var family=attr[5];
-                    int count=family==1 && len==8?4:family==2 && len==20?16:0;
-                    if(count==0)return null;
-                    int port=BinaryPrimitives.ReadUInt16BigEndian(attr[6..])^(int)(Cookie>>16);
-                    BinaryPrimitives.WriteUInt32BigEndian(mixed,Cookie);
-                    id.CopyTo(mixed[4..]);
-                    for(int i=0;i<count;i++)mixed[i]^=attr[8+i];
-                    var ip=new IPAddress(mixed[..count]);
-                    var mapped = new IPEndPoint(ip,port);
-                    if(!ValidCandidate(mapped))return null;
-                    candidate=mapped;
-                }
-                else if(type<0x8000)return null;
-                attr=attr[(4+padded)..];
+                if(candidate is not null || len<8 || attr[4]!=0)return null;
+                var family=attr[5];
+                int count=family==1 && len==8?4:family==2 && len==20?16:0;
+                if(count==0)return null;
+                int port=BinaryPrimitives.ReadUInt16BigEndian(attr[6..])^(int)(Cookie>>16);
+                BinaryPrimitives.WriteUInt32BigEndian(mixed,Cookie);
+                id.CopyTo(mixed[4..]);
+                for(int i=0;i<count;i++)mixed[i]^=attr[8+i];
+                var ip=new IPAddress(mixed[..count]);
+                var mapped = new IPEndPoint(ip,port);
+                if(!ValidCandidate(mapped))return null;
+                candidate=mapped;
             }
-            return candidate;
+            else if(type<0x8000 && !IsAllowedBindingAttribute(type))return null;
+            attr=attr[(4+padded)..];
         }
-        return null;
+        return candidate;
     }
 }

@@ -139,10 +139,55 @@ internal static class RelayDiscovery
             !(a[0]==203 && a[1]==0 && a[2]==113);
     }
 
+    internal static IPAddress[] SelectDnsServers(IEnumerable<IPAddress> candidates,int max=3)
+    {
+        var v4=new List<IPAddress>();
+        var v6=new List<IPAddress>();
+        var seen=new HashSet<IPAddress>();
+        foreach(var raw in candidates)
+        {
+            if(raw is null || raw.IsIPv6SiteLocal) continue;
+            var addr=raw.IsIPv4MappedToIPv6?raw.MapToIPv4():raw;
+            if(addr.Equals(IPAddress.Any) || addr.Equals(IPAddress.IPv6Any) || addr.Equals(IPAddress.None)) continue;
+            if(!seen.Add(addr)) continue;
+            if(addr.AddressFamily==AddressFamily.InterNetwork) v4.Add(addr);
+            else if(addr.AddressFamily==AddressFamily.InterNetworkV6) v6.Add(addr);
+        }
+        var result=new List<IPAddress>(Math.Min(max,v4.Count+v6.Count));
+        int i4=0, i6=0;
+        while(result.Count<max && (i4<v4.Count || i6<v6.Count))
+        {
+            if(i4<v4.Count) result.Add(v4[i4++]);
+            if(result.Count<max && i6<v6.Count) result.Add(v6[i6++]);
+        }
+        return result.ToArray();
+    }
+
+    internal static IPAddress[] DiscoverDnsServers()
+    {
+        NetworkInterface[] interfaces;
+        try { interfaces=NetworkInterface.GetAllNetworkInterfaces(); }
+        catch(NetworkInformationException) { return []; }
+        var candidates=new List<IPAddress>();
+        foreach(var nic in interfaces)
+        {
+            try
+            {
+                if(nic.OperationalStatus!=OperationalStatus.Up) continue;
+                foreach(var dns in nic.GetIPProperties().DnsAddresses)
+                    candidates.Add(dns);
+            }
+            catch(NetworkInformationException) {}
+            catch(PlatformNotSupportedException) {}
+            catch(NotImplementedException) {}
+            catch(SocketException) {}
+        }
+        return SelectDnsServers(candidates);
+    }
+
     internal static async Task<string[]> Query(string name,ushort type,CancellationToken ct)
     {
-        var servers=NetworkInterface.GetAllNetworkInterfaces().Where(i=>i.OperationalStatus==OperationalStatus.Up)
-            .SelectMany(i=>i.GetIPProperties().DnsAddresses).Distinct().Take(3).ToArray();
+        var servers=DiscoverDnsServers();
         foreach(var server in servers)
         {
             using var timer=CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -169,6 +214,7 @@ internal static class RelayDiscovery
         }
         request.Write([0,(byte)(type>>8),(byte)type,0,1]); byte[] query=request.ToArray();
         using var udp=new UdpClient(server.AddressFamily);
+        ManagedStun.DisableUdpConnReset(udp.Client);
         udp.Connect(server);
         await udp.SendAsync(query,ct);
         var reply=(await udp.ReceiveAsync(ct)).Buffer;
@@ -239,13 +285,15 @@ internal static class RelayDiscovery
             }
             else if (cls==1 && kind==type && kind==16)
             {
-                var txt=new StringBuilder();
+                byte[] buf=new byte[size];
+                int written=0;
                 while(p<end)
                 {
                     int n=b[p++]; if(p+n>end) throw new InvalidDataException("Short TXT segment");
-                    txt.Append(Encoding.ASCII.GetString(b,p,n));p+=n;
+                    Buffer.BlockCopy(b,p,buf,written,n);
+                    written+=n; p+=n;
                 }
-                answers.Add((owner,txt.ToString()));
+                answers.Add((owner,Encoding.UTF8.GetString(buf,0,written)));
             }
             else if(cls==1 && kind==type && kind==33 && size>=7)
             {

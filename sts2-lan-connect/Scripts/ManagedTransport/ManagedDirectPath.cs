@@ -6,22 +6,32 @@ namespace ManagedProof;
 
 internal sealed class ManagedDirectPath : IDisposable
 {
-    private const int Header=9, Tag=16, GameMax=1212, ChallengeSize=16;
-    private const long HealthyMs=1100;
+    private const int Header=9, Tag=16, GameMax=1212, ChallengeSize=16, ChallengeWindow=6;
+    private const long HealthyMs=1100, ProbeIntervalMs=250;
     public enum Kind:byte { Probe=1, Echo=2, Game=3 }
     private readonly AesGcm tx, rx;
     private readonly IPEndPoint[] others;
     private IPEndPoint? selected;
     private long rtt=-1;
-    internal IPEndPoint? Selected(long now) { lock(gate)return now<=validUntil?selected:null; }
-    internal long Rtt(long now) { lock(gate)return now<=validUntil?rtt:-1; }
+    internal IPEndPoint? Selected(long now) { lock(gate)return !disposed && now<=validUntil?selected:null; }
+    internal long Rtt(long now) { lock(gate)return !disposed && now<=validUntil?rtt:-1; }
     private readonly object gate=new();
+    private bool disposed;
     private ulong sent, high, seen;
-    private byte[]? challenge;
+    private readonly (byte[]? Token,long SentAt)[] challenges=new (byte[]?,long)[ChallengeWindow];
+    private int challengeNext;
     private long lastProbe=-10_000, validUntil=-10_000;
     private int ignored;
     public int Rejected=>Volatile.Read(ref ignored);
-    public bool Ready(long now){ lock(gate)return now<=validUntil; }
+    public bool Ready(long now){ lock(gate)return !disposed && now<=validUntil; }
+    internal int NextProbeDelayMs(long now)
+    {
+        lock(gate)
+        {
+            long remaining=ProbeIntervalMs-(now-lastProbe);
+            return remaining<=0?0:(int)Math.Min(remaining,ProbeIntervalMs);
+        }
+    }
 
     public ManagedDirectPath(IPEndPoint[] remotes, byte[] pairKey, byte[] epoch, bool host)
     {
@@ -58,15 +68,17 @@ internal sealed class ManagedDirectPath : IDisposable
     {
         lock(gate)
         {
-            if(now-lastProbe<250)return null;
+            if(disposed || now-lastProbe<ProbeIntervalMs)return null;
             lastProbe=now;
-            challenge=RandomNumberGenerator.GetBytes(ChallengeSize);
-            return Protect(Kind.Probe,challenge);
+            byte[] token=RandomNumberGenerator.GetBytes(ChallengeSize);
+            challenges[challengeNext]=(token,now);
+            challengeNext=(challengeNext+1)%ChallengeWindow;
+            return Protect(Kind.Probe,token);
         }
     }
     public byte[]? Game(byte[] data,long now)
     {
-        lock(gate)return now<=validUntil && data.Length is >0 and <=GameMax?Protect(Kind.Game,data):null;
+        lock(gate)return !disposed && now<=validUntil && data.Length is >0 and <=GameMax?Protect(Kind.Game,data):null;
     }
     private bool AcceptCounter(ulong n)
     {
@@ -93,6 +105,7 @@ internal sealed class ManagedDirectPath : IDisposable
         var plaintext=new byte[n];
         lock(gate)
         {
+            if(disposed)return (null,null);
             try
             {
                 rx.Decrypt(Nonce(counter),packet.AsSpan(Header,n),packet.AsSpan(Header+n),
@@ -105,14 +118,38 @@ internal sealed class ManagedDirectPath : IDisposable
                 return (Protect(Kind.Echo,plaintext),null);
             if(type==Kind.Echo)
             {
-                if(challenge is null || now-lastProbe>HealthyMs ||
-                   !CryptographicOperations.FixedTimeEquals(plaintext,challenge))return Ignore();
-                challenge=null;
-                selected=sender; rtt=now-lastProbe;
+                int matched=-1;
+                for(int i=0;i<ChallengeWindow;i++)
+                {
+                    var entry=challenges[i];
+                    if(entry.Token is not null && now-entry.SentAt<=HealthyMs &&
+                       CryptographicOperations.FixedTimeEquals(plaintext,entry.Token))
+                    {
+                        matched=i;
+                        break;
+                    }
+                }
+                if(matched<0)return Ignore();
+                long sentAt=challenges[matched].SentAt;
+                for(int i=0;i<ChallengeWindow;i++)
+                {
+                    if(challenges[i].Token is not null && challenges[i].SentAt<=sentAt)
+                        challenges[i]=default;
+                }
+                selected=sender; rtt=Math.Max(0,now-sentAt);
                 validUntil=now+HealthyMs;
             }
             return type==Kind.Game && now<=validUntil?(null,plaintext):(null,null);
         }
     }
-    public void Dispose(){lock(gate){tx.Dispose();rx.Dispose();}}
+    public void Dispose()
+    {
+        lock(gate)
+        {
+            if(disposed)return;
+            disposed=true;
+            tx.Dispose();
+            rx.Dispose();
+        }
+    }
 }

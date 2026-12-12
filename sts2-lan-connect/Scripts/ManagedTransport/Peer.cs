@@ -30,6 +30,11 @@ internal sealed class Peer(string name, string secret, Peer.PeerIdentity identit
             }
         }
     }
+    internal const long RouteExpiryMs = 45_000;
+    internal const long ActiveVerifyWindowMs = 6_000;
+    private Func<long> _clock = static () => Environment.TickCount64;
+    internal Func<long> Clock { get => _clock; set => _clock = value ?? (static () => Environment.TickCount64); }
+    private long Now() => _clock();
     private bool hostLeaseServer => identity.InitialIp == 0x0a000001;
     private bool requestLease => identity.InitialIp == 0;
     private readonly byte[] leaseNonce = RandomNumberGenerator.GetBytes(24);
@@ -37,11 +42,11 @@ internal sealed class Peer(string name, string secret, Peer.PeerIdentity identit
     private const uint HostAddress=0x0a000001;
     private const byte LeasePortVersion=1;
     internal uint VirtualIp => Volatile.Read(ref identity.Ip);
-    internal uint RelayId => relay;
+    internal uint RelayId => Volatile.Read(ref relay);
     internal record SeenPeer(uint Id,uint Ip,string? Name,long Rx,long Tx,long RxBytes,long TxBytes,long SeenAt)
     { internal long AdvertisedAt { get; init; } internal long PacketAt { get; init; } }
     private readonly ConcurrentDictionary<uint,SeenPeer> records = new();
-    internal SeenPeer[] Routes => records.Values.Where(x=>Environment.TickCount64-x.SeenAt<45000).ToArray();
+    internal SeenPeer[] Routes => records.Values.Where(x=>Now()-x.SeenAt<RouteExpiryMs).ToArray();
     internal long RelayRx => Interlocked.Read(ref relayRx);
     internal long RelayTx => Interlocked.Read(ref relayTx);
     internal long RelayRxBytes => Interlocked.Read(ref relayRxBytes);
@@ -50,7 +55,8 @@ internal sealed class Peer(string name, string secret, Peer.PeerIdentity identit
     internal long RxBytes => Interlocked.Read(ref rxBytes);
     internal long TxBytes => Interlocked.Read(ref txBytes);
     private void ReceivedRelay(int bytes) { Interlocked.Increment(ref relayRx); Interlocked.Add(ref relayRxBytes,bytes); }
-    internal long LastRttMs { get; private set; } = -1;
+    private long lastRttMs = -1;
+    internal long LastRttMs => Interlocked.Read(ref lastRttMs);
     private long pingSentAt;
     private uint pingSequence;
     private readonly uint id = identity.Id;
@@ -66,8 +72,12 @@ internal sealed class Peer(string name, string secret, Peer.PeerIdentity identit
     internal void EnableReconnect() => Volatile.Write(ref allowReconnect, 1);
     private static bool Transient(Exception e) =>
         e is IOException or SocketException or WebSocketException or OperationCanceledException or TimeoutException;
+    private static uint RequireUInt32(ulong value,string field) =>
+        value<=uint.MaxValue?(uint)value:throw new InvalidDataException($"{field} out of uint32 range");
     private readonly SemaphoreSlim sendGate = new(1);
-    private readonly ConcurrentDictionary<uint,(uint Id,long Last)> routes = new();
+    private readonly record struct RouteEntry(uint Id,long Last,long VerifiedAt);
+    private readonly ConcurrentDictionary<uint,RouteEntry> routes = new();
+    private readonly ConcurrentDictionary<(uint Addr,uint PeerId),(long Last,string? Nick)> announced = new();
     private readonly Dictionary<(uint,uint,ulong,byte),Pieces> fragments = new();
     private sealed record Pieces(byte[]?[] Chunks,long Born) { public byte[] Descriptor=[]; public int Size; }
     private uint relay;
@@ -75,12 +85,12 @@ internal sealed class Peer(string name, string secret, Peer.PeerIdentity identit
     private NetworkStream? stream;
     private ClientWebSocket? web;
     private UdpRelay? udp;
-    private ulong lastSyncTransaction;
+    private long lastSyncTransaction;
     private long lastPong;
     private int dataRx, dataTx, rejects;
-    internal int Rx => dataRx;
-    internal int Tx => dataTx;
-    internal int Rejected => rejects;
+    internal int Rx => Volatile.Read(ref dataRx);
+    internal int Tx => Volatile.Read(ref dataTx);
+    internal int Rejected => Volatile.Read(ref rejects);
     internal uint Id => id;
     internal TaskCompletionSource Advertised { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal event Func<uint,ushort,ushort,byte[],Task>? Datagram;
@@ -212,15 +222,17 @@ internal sealed class Peer(string name, string secret, Peer.PeerIdentity identit
                 f=await Receive(ct);
         if (f[8]!=2 || f[9]!=0 || Le(f.AsSpan(12))!=f.Length-16) throw new InvalidDataException($"Expected legacy relay handshake, got type {f[8]}");
         var answer=new Pb(f[16..]);
-        relay=checked((uint)answer.Num(2));
-        shared=answer.Str(5)!=name;
+        uint relayId=RequireUInt32(answer.Num(2),"Relay peer id");
+        bool isShared=answer.Str(5)!=name;
         var gotDigest=answer.Bytes(6);
-        if (relay==0 || relay==id || Le(f)!=relay || answer.Num(1)!=0xd1e1a5e1 || answer.Num(3)!=1 ||
-            gotDigest.Length!=32 || (shared ? gotDigest.Any(x=>x!=0) : !CryptographicOperations.FixedTimeEquals(gotDigest,digest)))
+        if (relayId==0 || relayId==id || Le(f)!=relayId || answer.Num(1)!=0xd1e1a5e1 || answer.Num(3)!=1 ||
+            gotDigest.Length!=32 || (isShared ? gotDigest.Any(x=>x!=0) : !CryptographicOperations.FixedTimeEquals(gotDigest,digest)))
             throw new InvalidDataException("Relay handshake identity/digest mismatch");
-        lastPong=Environment.TickCount64;
+        Volatile.Write(ref relay,relayId);
+        Volatile.Write(ref shared,isShared);
+        Interlocked.Exchange(ref lastPong,Now());
         Volatile.Write(ref linkReady,1);
-        report?.Invoke($"handshake relay={relay} shared={shared}");
+        report?.Invoke($"handshake relay={relayId} shared={isShared}");
     }
 
     // Keep logical peer id, address allocation, and the game sockets live. Retry
@@ -229,9 +241,9 @@ internal sealed class Peer(string name, string secret, Peer.PeerIdentity identit
     {
         while (!ct.IsCancellationRequested)
         {
-            try { await RunLink(ct); throw new IOException("Relay transport ended"); }
+            try { await RunLink(ct); ct.ThrowIfCancellationRequested(); throw new IOException("Relay transport ended"); }
             catch (Exception e) when (Volatile.Read(ref allowReconnect)!=0 && !ct.IsCancellationRequested &&
-                (Transient(e) || e is ObjectDisposedException))
+                (Transient(e) || e is ObjectDisposedException or InvalidDataException))
             {
                 await CloseLink(ct);
                 report?.Invoke("relay link interrupted; retrying original endpoint");
@@ -298,7 +310,7 @@ internal sealed class Peer(string name, string secret, Peer.PeerIdentity identit
             udp?.Dispose(); udp=null;
             stream?.Dispose(); stream=null;
             tcp?.Dispose(); tcp=null;
-            LastRttMs=-1;
+            Interlocked.Exchange(ref lastRttMs,-1);
             fragments.Clear();
         }
         finally { sendGate.Release(); }
@@ -309,26 +321,41 @@ internal sealed class Peer(string name, string secret, Peer.PeerIdentity identit
         uint count=1;
         while (!ct.IsCancellationRequested)
         {
-            if (Environment.TickCount64-Interlocked.Read(ref lastPong)>6500)
+            long now=Now();
+            if (now-Interlocked.Read(ref lastPong)>6500)
                 throw new IOException("Relay stopped replying to keepalive");
+            PruneExpiredRoutes(now);
             byte[] seq=new byte[4];
-            pingSequence=count++;
-            Le(seq,pingSequence);
-            Interlocked.Exchange(ref pingSentAt,Environment.TickCount64);
-            await Send(4,relay,seq,false,ct);
+            uint currentPing=count++;
+            Volatile.Write(ref pingSequence,currentPing);
+            Le(seq,currentPing);
+            Interlocked.Exchange(ref pingSentAt,now);
+            uint currentRelay=RelayId;
+            await Send(4,currentRelay,seq,false,ct);
             uint addr=VirtualIp;
             byte[] self=Join(N(1,id),B(2,uuid),addr==0?[]:B(4,N(1,addr)),S(6,nodeToken),
                 N(9,addr==0?1UL:2UL),S(10,"2.6.4"),B(11,[]),N(12,session),N(13,24));
-            byte[] row=Join(B(1,Join(N(1,id),N(2,1))),B(2,V(relay)));
+            byte[] row=Join(B(1,Join(N(1,id),N(2,1))),B(2,V(currentRelay)));
             byte[] req=Join(N(1,id),N(2,session),N(3,1),B(4,B(1,self)),B(7,B(1,row)));
-            lastSyncTransaction=Random64();
-            await Rpc(8,relay,lastSyncTransaction,Join(S(1,name),S(2,"OspfRouteRpc"),S(3,"OspfRouteRpc"),N(4,1)),
-                Join(B(2,req),N(3,3000)),!shared,ct);
+            ulong tx=Random64();
+            Interlocked.Exchange(ref lastSyncTransaction,unchecked((long)tx));
+            await Rpc(8,currentRelay,tx,Join(S(1,name),S(2,"OspfRouteRpc"),S(3,"OspfRouteRpc"),N(4,1)),
+                Join(B(2,req),N(3,3000)),!Volatile.Read(ref shared),ct);
             if (VirtualIp==0 && Route(HostAddress,out var host))
             {
-                leaseHost=host;
+                Volatile.Write(ref leaseHost,host);
                 report?.Invoke("address request, host route found");
                 await SendLease(8,host,leaseNonce,0,ct);
+                // If same-code resume left both a stale and fresh host announced, also probe up to 2 alternate announced hosts.
+                int extra=0;
+                foreach(var kv in announced)
+                {
+                    if(kv.Key.Addr==HostAddress && kv.Key.PeerId!=host && now-kv.Value.Last<=RouteExpiryMs)
+                    {
+                        await SendLease(8,kv.Key.PeerId,leaseNonce,0,ct);
+                        if(++extra>=2) break;
+                    }
+                }
             }
             await Task.Delay(VirtualIp==0?500:1400,ct);
         }
@@ -348,22 +375,24 @@ internal sealed class Peer(string name, string secret, Peer.PeerIdentity identit
             { Interlocked.Increment(ref rejects); }
         }
     }
-    private async Task Handle(byte[] f,CancellationToken ct)
+    internal async Task Handle(byte[] f,CancellationToken ct)
     {
         uint from=Le(f), to=Le(f.AsSpan(4)), len=Le(f.AsSpan(12));
         byte type=f[8], flags=f[9];
         bool encrypted=(flags&1)!=0;
         if ((flags&0x10)!=0 || len>1984 || f.Length!=16+len+(encrypted?28:0))
             throw new InvalidDataException("Bad peer frame length or unsupported compression");
-        if (type==5 && from==id && to==relay && flags==0 && len==4)
+        uint currentRelay=RelayId;
+        if (type==5 && from==id && to==currentRelay && flags==0 && len==4)
         {
-            var now=Environment.TickCount64;
+            var now=Now();
             Interlocked.Exchange(ref lastPong,now);
-            if (Le(f.AsSpan(16))==pingSequence) LastRttMs=now-Interlocked.Read(ref pingSentAt);
+            if (Le(f.AsSpan(16))==Volatile.Read(ref pingSequence))
+                Interlocked.Exchange(ref lastRttMs,Math.Max(0,now-Interlocked.Read(ref pingSentAt)));
             return;
         }
-        if (type==4 && from==relay && to==id && flags==0 && len==4)
-        { await Send(5,relay,f[16..],false,ct,pong:true); return; }
+        if (type==4 && from==currentRelay && to==id && flags==0 && len==4)
+        { await Send(5,currentRelay,f[16..],false,ct,pong:true); return; }
         if (to!=id || from==0 || from==id) return;
         byte[] payload;
         if (encrypted)
@@ -374,24 +403,31 @@ internal sealed class Peer(string name, string secret, Peer.PeerIdentity identit
         else payload=f[16..];
         if (type==1)
         {
+            long now=Now();
             if (!encrypted || !ReadUdp(payload,VirtualIp,out var src,out var sp,out var dp,out var bytes) ||
-                !Route(src,out var known) || known!=from || bytes.Length>1416)
+                bytes.Length>1416 || !ResolveAuthenticatedSender(src,from,now))
                 throw new InvalidDataException("UDP not from a known authenticated room route");
             if (Datagram is not null) await Datagram(src,sp,dp,bytes);
-            if (sp!=33771 && dp!=33771) return;
+            if (sp!=33771 && dp!=33771)
+            {
+                if (records.TryGetValue(src,out var probeRow) && probeRow.Id==from)
+                    records.AddOrUpdate(src,probeRow,(key,latest)=>latest.Id==from
+                        ? latest with{SeenAt=now,PacketAt=now}:latest);
+                return;
+            }
             Interlocked.Increment(ref dataRx); Interlocked.Add(ref rxBytes,bytes.Length);
             if (records.TryGetValue(src,out var row) && row.Id==from)
                 records.AddOrUpdate(src,row,(key,latest)=>latest.Id==from
-                    ? latest with{Rx=latest.Rx+1,RxBytes=latest.RxBytes+bytes.Length,SeenAt=Environment.TickCount64,PacketAt=Environment.TickCount64}:latest);
+                    ? latest with{Rx=latest.Rx+1,RxBytes=latest.RxBytes+bytes.Length,SeenAt=now,PacketAt=now}:latest);
         }
         else if (type is 8 or 9)
         {
-            if (from!=relay)
+            if (from!=currentRelay)
             {
                 if (encrypted) await HandleLease(type,from,payload,ct);
                 return;
             }
-            if (!shared && !encrypted) return;
+            if (!Volatile.Read(ref shared) && !encrypted) return;
             await HandleRpc(type,from,payload,ct);
         }
     }
@@ -419,21 +455,122 @@ internal sealed class Peer(string name, string secret, Peer.PeerIdentity identit
         var body=new Pb(packet.Bytes(5));
         byte[] nonce=body.Bytes(1);
         if (nonce.Length!=leaseNonce.Length) return;
-        uint requested=checked((uint)body.Num(2));
+        uint requested=RequireUInt32(body.Num(2),"Lease IPv4");
         if (hostLeaseServer && type==8 && requested==0)
         {
-            var ip=identity.Lease(from,routes.ContainsKey);
+            PruneExpiredRoutes(Now());
+            var ip=identity.Lease(from,addr=>Route(addr,out _));
             if(ip==0) return;
             report?.Invoke("address lease granted");
             await SendLease(9,from,nonce,ip,ct);
         }
-        else if (requestLease && VirtualIp==0 && from==leaseHost && type==9 &&
-                 requested!=0 && CryptographicOperations.FixedTimeEquals(nonce,leaseNonce))
+        else if (requestLease && VirtualIp==0 && type==9 &&
+                 requested!=0 && CryptographicOperations.FixedTimeEquals(nonce,leaseNonce) &&
+                 (from==Volatile.Read(ref leaseHost) || IsFreshAnnounced(HostAddress,from,Now())))
         {
             CheckLeaseAddress(requested);
+            long now=Now();
+            PromoteVerifiedRoute(HostAddress,from,now);
             Interlocked.CompareExchange(ref identity.Ip,requested,0);
             report?.Invoke("managed IPv4 assigned");
         }
+    }
+
+    private bool IsFreshAnnounced(uint addr,uint peer,long now) =>
+        announced.TryGetValue((addr,peer),out var info) && now-info.Last<=RouteExpiryMs;
+
+    private void PromoteVerifiedRoute(uint addr,uint peer,long now)
+    {
+        string? nick=announced.TryGetValue((addr,peer),out var info)?info.Nick:null;
+        long adv=announced.TryGetValue((addr,peer),out var advInfo)?advInfo.Last:now;
+        routes[addr]=new(peer,now,now);
+        records.AddOrUpdate(addr,
+            _=>new(peer,addr,nick,0,0,0,0,now) {AdvertisedAt=adv,PacketAt=now},
+            (_,prev)=>prev.Id==peer
+                ? prev with {SeenAt=now,PacketAt=now,Name=prev.Name??nick}
+                : new(peer,addr,nick,0,0,0,0,now) {AdvertisedAt=adv,PacketAt=now});
+    }
+
+    internal bool ResolveAuthenticatedSender(uint src,uint from,long now)
+    {
+        if (routes.TryGetValue(src,out var current))
+        {
+            if (current.Id==from)
+            {
+                if (now-current.Last<=RouteExpiryMs)
+                {
+                    routes[src]=new(from,now,now);
+                    return true;
+                }
+                routes.TryRemove(new KeyValuePair<uint,RouteEntry>(src,current));
+            }
+            else
+            {
+                bool currentExpired=now-current.Last>RouteExpiryMs;
+                bool currentActive=!currentExpired && current.VerifiedAt>0 && now-current.VerifiedAt<=ActiveVerifyWindowMs;
+                if (!currentActive && IsFreshAnnounced(src,from,now))
+                {
+                    PromoteVerifiedRoute(src,from,now);
+                    return true;
+                }
+                return false;
+            }
+        }
+        if (IsFreshAnnounced(src,from,now))
+        {
+            PromoteVerifiedRoute(src,from,now);
+            return true;
+        }
+        return false;
+    }
+
+    internal void PruneExpiredRoutes(long now)
+    {
+        foreach (var kv in routes)
+        {
+            if (now-kv.Value.Last>RouteExpiryMs)
+                routes.TryRemove(kv);
+        }
+        foreach (var kv in announced)
+        {
+            if (now-kv.Value.Last>RouteExpiryMs)
+                announced.TryRemove(kv);
+        }
+        foreach (var kv in records)
+        {
+            if (now-kv.Value.SeenAt>=RouteExpiryMs)
+                records.TryRemove(kv);
+        }
+    }
+
+    internal void ApplyRouteAnnouncement(uint addr,uint peer,string nick,long now)
+    {
+        if (addr==VirtualIp || (addr&0xffffff00)!=(HostAddress&0xffffff00) || (addr&255) is 0 or 255 ||
+            peer==0 || peer==id || peer==RelayId) return;
+        string? cleanNick=nick.Length is >0 and <=64?nick:null;
+        if (announced.Count<512 || announced.ContainsKey((addr,peer)))
+            announced[(addr,peer)]=(now,cleanNick);
+        if (routes.TryGetValue(addr,out var old))
+        {
+            if (old.Id==peer)
+            {
+                routes[addr]=old with {Last=now};
+                if (records.TryGetValue(addr,out var known) && known.Id==peer)
+                    records.TryUpdate(addr,known with {AdvertisedAt=now,SeenAt=now},known);
+                return;
+            }
+            bool oldExpired=now-old.Last>RouteExpiryMs;
+            bool oldActivelyVerified=old.VerifiedAt>0 && now-old.VerifiedAt<=ActiveVerifyWindowMs;
+            if (!oldExpired && oldActivelyVerified) return;
+        }
+        else if (routes.Count>=254)
+        {
+            PruneExpiredRoutes(now);
+            if (routes.Count>=254) return;
+        }
+        routes[addr]=new(peer,now,0);
+        records[addr]=new(peer,addr,cleanNick,0,0,0,0,now) {AdvertisedAt=now};
+        report?.Invoke($"route {new IPAddress(new byte[]{(byte)(addr>>24),(byte)(addr>>16),(byte)(addr>>8),(byte)addr})} peer={peer}");
     }
 
     private async Task HandleRpc(byte type,uint from,byte[] payload,CancellationToken ct)
@@ -446,14 +583,14 @@ internal sealed class Peer(string name, string secret, Peer.PeerIdentity identit
         var content=rpc.Bytes(5); var descriptor=rpc.Bytes(4);
         if (total>1)
         {
-            var now=Environment.TickCount64;
-            foreach (var k in fragments.Where(kv=>now-kv.Value.Born>5000).Select(kv=>kv.Key).ToArray()) fragments.Remove(k);
+            var nowFrag=Now();
+            foreach (var k in fragments.Where(kv=>nowFrag-kv.Value.Born>5000).Select(kv=>kv.Key).ToArray()) fragments.Remove(k);
             if (total>32 || index>=total) throw new InvalidDataException("Bad fragment count");
             var key=(from,id,rpc.Num(3),type);
             if (!fragments.TryGetValue(key,out var state))
             {
                 if (fragments.Count>=8) return;
-                fragments[key]=state=new(new byte[total][],now);
+                fragments[key]=state=new(new byte[total][],nowFrag);
             }
             if ((ulong)state.Chunks.Length!=total || state.Chunks[index] is not null) return;
             state.Chunks[index]=content; state.Size+=content.Length;
@@ -465,7 +602,7 @@ internal sealed class Peer(string name, string secret, Peer.PeerIdentity identit
         var wrapper=new Pb(content);
         if (type==9)
         {
-            if (rpc.Num(3)==lastSyncTransaction)
+            if (rpc.Num(3)==unchecked((ulong)Interlocked.Read(ref lastSyncTransaction)))
             {
                 var result=new Pb(wrapper.Bytes(1));
                 if (wrapper.Fields.Any(x=>x.Number==2) || result.Fields.Any(x=>x.Number==3))
@@ -479,33 +616,26 @@ internal sealed class Peer(string name, string secret, Peer.PeerIdentity identit
             return;
         var request=new Pb(wrapper.Bytes(2));
         if (request.Num(1)!=from) return;
+        long now=Now();
+        PruneExpiredRoutes(now);
         foreach (byte[] info in new Pb(request.Bytes(4)).Repeated(1))
         {
             var p=new Pb(info);
-            uint addr=checked((uint)new Pb(p.Bytes(4)).Num(1)), peer=checked((uint)p.Num(1));
-            if (addr==VirtualIp || (addr&0xffffff00)!=(HostAddress&0xffffff00) || (addr&255) is 0 or 255 ||
-                peer==0 || peer==id || peer==relay) continue;
-            var now=Environment.TickCount64;
-            if (routes.TryGetValue(addr,out var old) && old.Id==peer)
-            {
-                if(records.TryGetValue(addr,out var known) && known.Id==peer)
-                    records.TryUpdate(addr,known with {AdvertisedAt=now,SeenAt=now},known);
-                continue;
-            }
-            if (routes.Count<254)
-            {
-                routes[addr]=(peer,now);
-                string nick=p.Str(6);
-                records[addr]=new(peer,addr,nick.Length is >0 and <=64?nick:null,0,0,0,0,now) {AdvertisedAt=now};
-                report?.Invoke($"route {new IPAddress(new byte[]{(byte)(addr>>24),(byte)(addr>>16),(byte)(addr>>8),(byte)addr})} peer={peer}");
-            }
+            uint addr=RequireUInt32(new Pb(p.Bytes(4)).Num(1),"OSPF route IPv4");
+            uint peer=RequireUInt32(p.Num(1),"OSPF peer id");
+            ApplyRouteAnnouncement(addr,peer,p.Str(6),now);
         }
-        await Rpc(9,from,rpc.Num(3),[],B(1,Join(N(1,1),N(2,session))),!shared,ct);
+        await Rpc(9,from,rpc.Num(3),[],B(1,Join(N(1,1),N(2,session))),!Volatile.Read(ref shared),ct);
     }
 
     internal bool Route(uint dst,out uint dest)
     {
-        if (routes.TryGetValue(dst,out var route)) { dest=route.Id; return true; }
+        long now=Now();
+        if (routes.TryGetValue(dst,out var route))
+        {
+            if (now-route.Last<=RouteExpiryMs) { dest=route.Id; return true; }
+            routes.TryRemove(new KeyValuePair<uint,RouteEntry>(dst,route));
+        }
         dest=0; return false;
     }
     internal async Task<bool> SendUdp(uint dst,ushort sport,ushort dport,byte[] payload,CancellationToken ct)
@@ -514,9 +644,10 @@ internal sealed class Peer(string name, string secret, Peer.PeerIdentity identit
         if (!await Send(1,target,IpUdp(VirtualIp,dst,sport,dport,payload),true,ct)) return false;
         if (sport!=33771 && dport!=33771) return true;
         Interlocked.Increment(ref dataTx); Interlocked.Add(ref txBytes,payload.Length);
+        long now=Now();
         if (records.TryGetValue(dst,out var row) && row.Id==target)
             records.AddOrUpdate(dst,row,(key,latest)=>latest.Id==target
-                ? latest with{Tx=latest.Tx+1,TxBytes=latest.TxBytes+payload.Length,SeenAt=Environment.TickCount64}:latest);
+                ? latest with{Tx=latest.Tx+1,TxBytes=latest.TxBytes+payload.Length,SeenAt=now}:latest);
         return true;
     }
     public void Dispose() { web?.Dispose(); udp?.Dispose(); stream?.Dispose(); tcp?.Dispose(); txCipher.Dispose(); rxCipher.Dispose(); sendGate.Dispose(); }

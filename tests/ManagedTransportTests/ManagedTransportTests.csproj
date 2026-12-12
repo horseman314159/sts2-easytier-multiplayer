@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>12.0</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <DefineConstants>$(DefineConstants);STS2_DIRECT_LAB</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../sts2-lan-connect/Scripts/ManagedTransport/Wire.cs" Link="ManagedTransport/Wire.cs" />
+    <Compile Include="../../sts2-lan-connect/Scripts/ManagedTransport/RelayDiscovery.cs" Link="ManagedTransport/RelayDiscovery.cs" />
+    <Compile Include="../../sts2-lan-connect/Scripts/ManagedTransport/UdpRelay.cs" Link="ManagedTransport/UdpRelay.cs" />
+    <Compile Include="../../sts2-lan-connect/Scripts/ManagedTransport/Peer.cs" Link="ManagedTransport/Peer.cs" />
+    <Compile Include="../../sts2-lan-connect/Scripts/ManagedTransport/ManagedStun.cs" Link="ManagedTransport/ManagedStun.cs" />
+    <Compile Include="../../sts2-lan-connect/Scripts/ManagedTransport/ManagedDirectPath.cs" Link="ManagedTransport/ManagedDirectPath.cs" />
+    <Compile Include="../../sts2-lan-connect/Scripts/ManagedTransport/ManagedDirectLane.cs" Link="ManagedTransport/ManagedDirectLane.cs" />
+    <Compile Include="../../sts2-lan-connect/Scripts/ManagedTransport/DirectPathLab.cs" Link="ManagedTransport/DirectPathLab.cs" />
+    <Compile Include="../../sts2-lan-connect/Scripts/ManagedTransport/DirectLaneLab.cs" Link="ManagedTransport/DirectLaneLab.cs" />
+    <Compile Include="../../sts2-lan-connect/Scripts/ManagedTransport/LoopbackTransport.cs" Link="ManagedTransport/LoopbackTransport.cs" />
+    <Compile Include="../../sts2-lan-connect/Scripts/ManagedTransport/BondTransport.cs" Link="ManagedTransport/BondTransport.cs" />
+  </ItemGroup>
+</Project>

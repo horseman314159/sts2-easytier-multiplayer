@@ -12,15 +12,39 @@ internal sealed class UdpRelay : IDisposable
     private readonly Socket socket;
     private readonly uint connection=(uint)RandomNumberGenerator.GetInt32(1,int.MaxValue);
     private UdpRelay(Socket sock)=>socket=sock;
+    internal static IPAddress[] SelectCandidates(IPAddress[] addresses,bool discovered,int max=4)
+    {
+        var v4=new List<IPAddress>();
+        var v6=new List<IPAddress>();
+        var seen=new HashSet<IPAddress>();
+        foreach(var raw in addresses)
+        {
+            var ip=raw.IsIPv4MappedToIPv6?raw.MapToIPv4():raw;
+            if(discovered && !RelayDiscovery.PublicV4(ip)) continue;
+            if(!seen.Add(ip)) continue;
+            if(ip.AddressFamily==AddressFamily.InterNetwork) v4.Add(ip);
+            else if(ip.AddressFamily==AddressFamily.InterNetworkV6) v6.Add(ip);
+        }
+        var result=new List<IPAddress>(Math.Min(max,v4.Count+v6.Count));
+        int i4=0, i6=0;
+        while(result.Count<max && (i4<v4.Count || i6<v6.Count))
+        {
+            if(i4<v4.Count) result.Add(v4[i4++]);
+            if(result.Count<max && i6<v6.Count) result.Add(v6[i6++]);
+        }
+        return result.ToArray();
+    }
+
     internal static async Task<UdpRelay> Open(Uri endpoint,bool discovered,CancellationToken ct)
     {
         var addresses=await Dns.GetHostAddressesAsync(endpoint.IdnHost,ct);
         Exception? failure=null;
-        foreach(var ip in addresses.Where(ip=>!discovered || RelayDiscovery.PublicV4(ip)).Take(4))
+        foreach(var ip in SelectCandidates(addresses,discovered,4))
         {
             using var attempt=CancellationTokenSource.CreateLinkedTokenSource(ct);
             attempt.CancelAfter(TimeSpan.FromSeconds(1));
             var sock=new Socket(ip.AddressFamily,SocketType.Dgram,ProtocolType.Udp);
+            ManagedStun.DisableUdpConnReset(sock);
             var link=new UdpRelay(sock);
             try
             {

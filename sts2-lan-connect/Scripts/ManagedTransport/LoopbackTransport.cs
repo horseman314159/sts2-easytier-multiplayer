@@ -10,6 +10,22 @@ internal static class LoopbackTransport
 {
     internal const ushort GamePort=33771;
     internal const uint HostIp=0x0a000001;
+    private static UdpClient CreateLoopbackUdp(int bindPort)
+    {
+        var client=new UdpClient(AddressFamily.InterNetwork);
+        try
+        {
+            ManagedStun.DisableUdpConnReset(client.Client);
+            client.Client.Bind(new IPEndPoint(IPAddress.Loopback,bindPort));
+            return client;
+        }
+        catch
+        {
+            client.Dispose();
+            throw;
+        }
+    }
+
     internal static async Task RunAsync(string network,string secret,uint ownIp,int localPort,Uri relay,
         Action<string>? report,Action<Peer>? started,CancellationToken cancellation,
         Func<int>? allowedSource = null, bool verifyRoute = false, string nodeToken = "sts2-managed-proof", bool discovered=false)
@@ -23,7 +39,7 @@ internal static class LoopbackTransport
             connect.CancelAfter(TimeSpan.FromSeconds(8));
             await peer.Connect(relay,connect.Token,discovered);
         }
-        using var guestSocket=host?null:new UdpClient(new IPEndPoint(IPAddress.Loopback,localPort));
+        using var guestSocket=host?null:CreateLoopbackUdp(localPort);
         var hostSockets=new Dictionary<(uint,ushort),(UdpClient Socket,long Seen)>();
         IPEndPoint? guestGame=null;
         ushort virtualGuestPort=44001;
@@ -51,7 +67,7 @@ internal static class LoopbackTransport
                     }
                     loops.RemoveAll(t=>t.IsCompletedSuccessfully);
                     if (hostSockets.Count>=48) return;
-                    var socket=new UdpClient(new IPEndPoint(IPAddress.Loopback,0));
+                    var socket=CreateLoopbackUdp(0);
                     socket.Connect(IPAddress.Loopback,localPort);
                     mapping=(socket,now);
                     loops.Add(Task.Run(async ()=>{
@@ -60,14 +76,18 @@ internal static class LoopbackTransport
                             UdpReceiveResult got;
                             try { got=await socket.ReceiveAsync(ct); }
                             catch(ObjectDisposedException) { return; }
-                            catch(SocketException e) when(e.SocketErrorCode is SocketError.ConnectionRefused or SocketError.ConnectionReset)
+                            catch(OperationCanceledException) when(ct.IsCancellationRequested) { return; }
+                            catch(SocketException e) when(e.SocketErrorCode==SocketError.OperationAborted) { return; }
+                            catch(SocketException e) when(ManagedStun.IsTransientUdpError(e.SocketErrorCode))
                             { continue; }
                             if (got.Buffer.Length<=1400) await peer.SendUdp(ip,GamePort,sport,got.Buffer,ct);
                         }
                     }));
                 }
                 hostSockets[(ip,sport)] = (mapping.Socket,now);
-                await mapping.Socket.SendAsync(buffer,ct);
+                try { await mapping.Socket.SendAsync(buffer,ct); }
+                catch(SocketException e) when(ManagedStun.IsTransientUdpError(e.SocketErrorCode) || e.SocketErrorCode==SocketError.OperationAborted) {}
+                catch(ObjectDisposedException) {}
             }
             else if (verifyRoute && ip==HostIp && sport==checkPort && dport==virtualGuestPort &&
                      System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(buffer,nonce))
@@ -77,7 +97,12 @@ internal static class LoopbackTransport
                 int allowedPort=allowedSource?.Invoke() ?? 0;
                 var target=allowedSource is null ? Volatile.Read(ref guestGame)
                     : allowedPort is >0 and <=65535 ? new IPEndPoint(IPAddress.Loopback,allowedPort) : null;
-                if (target is not null) await guestSocket!.SendAsync(buffer,target,ct);
+                if (target is not null)
+                {
+                    try { await guestSocket!.SendAsync(buffer,target,ct); }
+                    catch(SocketException e) when(ManagedStun.IsTransientUdpError(e.SocketErrorCode) || e.SocketErrorCode==SocketError.OperationAborted) {}
+                    catch(ObjectDisposedException) {}
+                }
             }
         };
         Task guestLoop=host?Task.Delay(Timeout.Infinite,ct):Task.Run(async ()=>
@@ -85,7 +110,12 @@ internal static class LoopbackTransport
             var lastReport=0L;
             while (!ct.IsCancellationRequested)
             {
-                var got=await guestSocket!.ReceiveAsync(ct);
+                UdpReceiveResult got;
+                try { got=await guestSocket!.ReceiveAsync(ct); }
+                catch(ObjectDisposedException) when(ct.IsCancellationRequested) { return; }
+                catch(SocketException e) when(ManagedStun.IsTransientUdpError(e.SocketErrorCode) ||
+                    (e.SocketErrorCode==SocketError.OperationAborted && !ct.IsCancellationRequested))
+                { continue; }
                 if (!peer.Route(HostIp,out _))
                 {
                     if (Environment.TickCount64-lastReport>1000) { report?.Invoke("waiting host route"); lastReport=Environment.TickCount64; }
