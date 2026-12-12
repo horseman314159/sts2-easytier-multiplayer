@@ -38,8 +38,12 @@ internal static class EasyTierSettingsEntrypoints
         // Native controller links otherwise skip newly inserted rows.
         if (rows.GetNodeOrNull<Control>("LanguageLine/DisplayDropdownAnchor") is { } language)
         {
-            if (language.GetNodeOrNull<Control>(language.FocusNeighborBottom) is { } next)
+            if (language.GetNodeOrNull<Control>(language.FocusNeighborBottom) is { } next
+                && !ReferenceEquals(next, language) && !ReferenceEquals(next, button))
+            {
                 button.FocusNeighborBottom = next.GetPath();
+                next.FocusNeighborTop = button.GetPath();
+            }
             button.FocusNeighborTop = language.GetPath();
             language.FocusNeighborBottom = button.GetPath();
         }

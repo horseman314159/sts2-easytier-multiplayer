@@ -1,4 +1,7 @@
 using System;
+using System.IO;
+using System.Net.Sockets;
+using System.Net.WebSockets;
 using Godot;
 using Steamworks;
 
@@ -49,6 +52,7 @@ internal static class EasyTierUi
             invite.Pressed += ShowSteamFriends;
         }
         dialog.Confirmed += dialog.QueueFree;
+        dialog.Canceled += dialog.QueueFree;
         dialog.CloseRequested += dialog.QueueFree;
         tree.Root.AddChild(dialog);
         EasyTierOverlayFont.Apply(dialog);
@@ -105,11 +109,22 @@ internal static class EasyTierUi
             });
         };
         picker.Confirmed += picker.QueueFree;
+        picker.Canceled += picker.QueueFree;
         picker.CloseRequested += picker.QueueFree;
         tree.Root.AddChild(picker);
         EasyTierOverlayFont.Apply(picker);
         picker.PopupCentered();
     }
+
+    internal static string FormatFailureMessage(Exception error) => error switch
+    {
+        InvalidOperationException { Message: { Length: > 0 } message } when !string.IsNullOrWhiteSpace(message) => message,
+        TimeoutException => "远程联机超时：未能及时连上中继节点或找到房主。请检查网络连接和「EasyTier 节点设置」后重试。",
+        WebSocketException => "远程联机失败：WSS 中继握手或连接异常。请检查网络环境，或在「EasyTier 节点设置」中改选其他节点后重试。",
+        SocketException => "远程联机失败：无法连接到已启用的中继节点。请检查网络连接、防火墙及「EasyTier 节点设置」后重试。",
+        IOException => "远程联机失败：中继连接中断或未连上任何可用节点。请检查网络连接和「EasyTier 节点设置」后重试。",
+        _ => "远程联机失败。请检查网络连接和「EasyTier 节点设置」，或稍后重试。"
+    };
 
     internal static void ShowFailure(Exception error)
     {
@@ -118,8 +133,7 @@ internal static class EasyTierUi
             EasyTierNodeSettings.Show(forRemotePlay: true);
             return;
         }
-        // Do not log raw child output or include room credentials in logs/UI.
-        LanConnectPopupUtil.ShowInfo(error is InvalidOperationException
-            ? error.Message : "远程联机失败。请检查 EasyTier 文件存在且有执行权限。");
+        // Do not include raw socket URLs, hostnames, or room credentials in logs/UI.
+        LanConnectPopupUtil.ShowInfo(FormatFailureMessage(error));
     }
 }

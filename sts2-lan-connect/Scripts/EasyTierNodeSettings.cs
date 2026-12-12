@@ -11,7 +11,7 @@ namespace Sts2LanConnect.Scripts;
 
 internal static class EasyTierNodeSettings
 {
-    private enum ProbeKind { Skipped, Tcp, Tls, TlsFailed, Failed }
+    internal enum ProbeKind { Skipped, LocalOnly, Tcp, Tls, TlsFailed, Failed }
 
     private static readonly Color GoodInk = EasyTierOverlayStyle.Leaf;
     private static readonly Color WarnInk = new("#ffc67c");
@@ -93,10 +93,11 @@ internal static class EasyTierNodeSettings
             TooltipText = "默认用主路，备路可接替。开启后比较认证的玩家到房主往返时间，不保证降低丢包。\n仅在下次新开或加入 EasyTier 房间生效，当前对局和复用原连接的快速 SL 不换路由策略。"
         };
         root.AddChild(latencyFirst);
-        var widerPool=new CheckBox {
-            Text="最多四条中继（房主设置，默认关闭）",
-            TooltipText="默认最多两条。开启后可以从最多四个已启用节点中选路；客机仍只需能用其中一条。双发最多使用两路。",
-            ButtonPressed=selection.ExpandedRelayPool
+        var widerPool = new CheckBox
+        {
+            Text = "最多四条中继（房主设置，默认关闭）",
+            TooltipText = "默认最多两条。开启后可以从最多四个已启用节点中选路；客机仍只需能用其中一条。双发最多使用两路。",
+            ButtonPressed = selection.ExpandedRelayPool
         };
         root.AddChild(widerPool);
         var recoveryGrace = new CheckBox
@@ -128,12 +129,19 @@ internal static class EasyTierNodeSettings
             TooltipText = "每次重启后在这里解锁。口令不保存；关闭并保存会删除本机的房间码记录，不影响游戏存档。"
         };
         root.AddChild(rememberRooms);
+        var vaultStatus = new Label
+        {
+            Name = "RoomVaultStatus",
+            AutowrapMode = TextServer.AutowrapMode.WordSmart
+        };
+        vaultStatus.AddThemeFontSizeOverride("font_size", 14);
+        root.AddChild(vaultStatus);
         var vaultPassword = new LineEdit
         {
             Secret = true,
             MaxLength = 160,
             PlaceholderText = "房间码口令（至少 12 字符）",
-            Visible = rememberRooms.ButtonPressed && EasyTierRememberedRooms.PersistenceLocked
+            Visible = false
         };
         root.AddChild(vaultPassword);
         var confirmPassword = new LineEdit
@@ -144,13 +152,6 @@ internal static class EasyTierNodeSettings
             Visible = false
         };
         root.AddChild(confirmPassword);
-        bool existingVault = EasyTierRoomStore.HasVault;
-        if (rememberRooms.ButtonPressed) confirmPassword.Visible = !existingVault && vaultPassword.Visible;
-        rememberRooms.Toggled += enabled =>
-        {
-            vaultPassword.Visible = enabled && EasyTierRememberedRooms.PersistenceLocked;
-            confirmPassword.Visible = vaultPassword.Visible && !existingVault;
-        };
 
         var rows = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
         rows.AddThemeConstantOverride("separation", 5);
@@ -167,7 +168,7 @@ internal static class EasyTierNodeSettings
         var probe = new Button
         {
             Text = "测试连通性",
-            TooltipText = "仅测试已勾选节点：tcp/ws 仅测 TCP 端口连通，wss/https 额外验证 TLS 握手（不含 EasyTier 协议；udp/txt/srv 跳过）"
+            TooltipText = "仅测试已勾选节点：tcp 与本机回环 ws 仅测 TCP 端口连通（非本机 ws:// 不会被使用），wss/https 额外验证 TLS 握手（不含 EasyTier 协议；udp/txt/srv 跳过）"
         };
         var reset = new Button { Text = "恢复默认勾选" };
         var clear = new Button { Text = "取消全部勾选" };
@@ -213,11 +214,147 @@ internal static class EasyTierNodeSettings
         footer.AddChild(save);
         shell.AddChild(footer);
 
+        Viewport? modalViewport = null;
+        Control? previousFocus = null;
+
         void Status(string? detail = null)
         {
             status.Text = $"已勾选 {enabled.Count} / {EasyTierPeerCatalog.MaxEnabled}"
                 + (detail is null ? "" : $"  ·  {detail}");
             status.TooltipText = detail ?? "";
+        }
+
+        void RefreshModalFocus()
+        {
+            if (!GodotObject.IsInstanceValid(layer) || !layer.IsInsideTree() || !GodotObject.IsInstanceValid(panel)) return;
+
+            var focusables = new List<Control>();
+            void Collect(Node node)
+            {
+                if (node is Control ctrl)
+                {
+                    if (!ctrl.Visible) return;
+                    if (ctrl.FocusMode == Control.FocusModeEnum.All) focusables.Add(ctrl);
+                }
+                foreach (Node child in node.GetChildren()) Collect(child);
+            }
+            Collect(panel);
+            if (focusables.Count == 0) return;
+
+            for (int i = 0; i < focusables.Count; i++)
+            {
+                focusables[i].FocusNext = focusables[(i + 1) % focusables.Count].GetPath();
+                focusables[i].FocusPrevious = focusables[(i - 1 + focusables.Count) % focusables.Count].GetPath();
+            }
+
+            foreach (Control single in new Control[] { latencyFirst, widerPool, recoveryGrace, direct, redundant, rememberRooms, vaultPassword, confirmPassword })
+            {
+                if (!single.Visible) continue;
+                NodePath self = single.GetPath();
+                single.FocusNeighborLeft = self;
+                single.FocusNeighborRight = self;
+            }
+            input.FocusNeighborLeft = input.GetPath();
+            input.FocusNeighborRight = add.GetPath();
+            add.FocusNeighborLeft = input.GetPath();
+            add.FocusNeighborRight = add.GetPath();
+            probe.FocusNeighborLeft = probe.GetPath();
+            importBtn.FocusNeighborRight = importBtn.GetPath();
+
+            NodePath topPath = latencyFirst.GetPath();
+            NodePath cancelPath = cancel.GetPath();
+            NodePath savePath = save.GetPath();
+            latencyFirst.FocusNeighborTop = cancelPath;
+            cancel.FocusNeighborLeft = savePath;
+            cancel.FocusNeighborRight = savePath;
+            cancel.FocusNeighborBottom = topPath;
+            save.FocusNeighborLeft = cancelPath;
+            save.FocusNeighborRight = cancelPath;
+            save.FocusNeighborBottom = topPath;
+
+            Control[]? lastRowControls = null;
+            foreach (Node rowNode in rows.GetChildren())
+            {
+                if (rowNode is not HBoxContainer rowBox) continue;
+                var rowControls = rowBox.GetChildren().OfType<Control>()
+                    .Where(c => c.Visible && c.FocusMode == Control.FocusModeEnum.All).ToArray();
+                if (rowControls.Length == 0) continue;
+                rowControls[0].FocusNeighborLeft = rowControls[0].GetPath();
+                rowControls[^1].FocusNeighborRight = rowControls[^1].GetPath();
+                for (int i = 0; i < rowControls.Length - 1; i++)
+                {
+                    rowControls[i].FocusNeighborRight = rowControls[i + 1].GetPath();
+                    rowControls[i + 1].FocusNeighborLeft = rowControls[i].GetPath();
+                }
+                lastRowControls = rowControls;
+            }
+            if (lastRowControls is not null)
+            {
+                foreach (Control c in lastRowControls) c.FocusNeighborBottom = cancelPath;
+                NodePath lastPath = lastRowControls[0].GetPath();
+                cancel.FocusNeighborTop = lastPath;
+                save.FocusNeighborTop = lastPath;
+            }
+            else
+            {
+                NodePath presetPath = importBtn.GetPath();
+                cancel.FocusNeighborTop = presetPath;
+                save.FocusNeighborTop = presetPath;
+            }
+        }
+
+        void RefreshVaultUi()
+        {
+            bool hasVault = EasyTierRoomStore.HasVault;
+            bool locked = EasyTierRememberedRooms.PersistenceLocked;
+            vaultPassword.Visible = rememberRooms.ButtonPressed && locked;
+            confirmPassword.Visible = vaultPassword.Visible && !hasVault;
+            vaultPassword.PlaceholderText = hasVault ? "输入房间码口令以解锁" : "房间码口令（至少 12 字符）";
+
+            string stateText;
+            Color stateColor;
+            if (!rememberRooms.ButtonPressed)
+            {
+                stateText = hasVault
+                    ? "当前状态：未启用（保存后将删除本机已保存的房间码记录）"
+                    : "当前状态：未启用";
+                stateColor = hasVault ? WarnInk : MutedInk;
+            }
+            else if (!locked)
+            {
+                stateText = "当前状态：本次已解锁";
+                stateColor = GoodInk;
+            }
+            else if (hasVault)
+            {
+                stateText = "当前状态：已锁定（输入口令后点保存解锁）";
+                stateColor = WarnInk;
+            }
+            else
+            {
+                stateText = "当前状态：未创建（输入新口令并确认后点保存）";
+                stateColor = WarnInk;
+            }
+            vaultStatus.Text = stateText;
+            vaultStatus.AddThemeColorOverride("font_color", stateColor);
+            RefreshModalFocus();
+        }
+
+        void KeepFocusInModal(Control focused)
+        {
+            if (!GodotObject.IsInstanceValid(layer) || layer.IsQueuedForDeletion()
+                || !layer.IsInsideTree() || !GodotObject.IsInstanceValid(panel)) return;
+            if (ReferenceEquals(focused, panel) || panel.IsAncestorOf(focused)) return;
+            if (GodotObject.IsInstanceValid(cancel)) cancel.GrabFocus();
+        }
+
+        void CloseModal()
+        {
+            if (GodotObject.IsInstanceValid(modalViewport))
+                modalViewport!.GuiFocusChanged -= KeepFocusInModal;
+            layer.QueueFree();
+            if (GodotObject.IsInstanceValid(previousFocus) && previousFocus!.IsInsideTree() && previousFocus.IsVisibleInTree())
+                previousFocus.GrabFocus();
         }
 
         void RefreshRows()
@@ -313,6 +450,7 @@ internal static class EasyTierNodeSettings
             rows.AddChild(new Label { Text = $"内置节点（{EasyTierPeerCatalog.Public.Count} 个）" });
             foreach (EasyTierPublicPeer peer in EasyTierPeerCatalog.Public)
                 AddRow(peer.Endpoint, peer.Label, true, peer.Default);
+            RefreshModalFocus();
         }
 
         void AddCustom()
@@ -336,12 +474,17 @@ internal static class EasyTierNodeSettings
             RefreshRows();
             if (!known) Callable.From(() =>
             {
-                if (GodotObject.IsInstanceValid(scroll)) scroll.EnsureControlVisible(rows);
+                if (GodotObject.IsInstanceValid(scroll) && GodotObject.IsInstanceValid(rows))
+                    scroll.EnsureControlVisible(rows);
             }).CallDeferred();
             input.Clear();
             InvalidateProbeResults();
             input.GrabFocus();
-            Status(atLimit ? "该节点未启用；可取消其他节点再勾选。" : known ? "已勾选该节点。" : "已添加，保存后生效。");
+            bool ignoredWs = Uri.TryCreate(endpoint, UriKind.Absolute, out Uri? addedUri) && IsNonLoopbackWs(addedUri);
+            if (ignoredWs)
+                Status(atLimit ? "该节点未启用；且非本机 ws:// 不会被联机使用。" : "已添加，但非本机 ws:// 不会被联机使用，建议改用 wss:// 或 tcp://。");
+            else
+                Status(atLimit ? "该节点未启用；可取消其他节点再勾选。" : known ? "已勾选该节点。" : "已添加，保存后生效。");
         }
 
         // Synchronize Cancel and Dispose on probeGate so a finished or cancelled
@@ -421,7 +564,7 @@ internal static class EasyTierNodeSettings
 
             _ = Task.Run(async () =>
             {
-                int tcpOk = 0, tlsOk = 0, tlsFail = 0;
+                int tcpOk = 0, tlsOk = 0, tlsFail = 0, localOnly = 0;
                 try
                 {
                     using var limiter = new SemaphoreSlim(6);
@@ -436,6 +579,7 @@ internal static class EasyTierNodeSettings
                                 case ProbeKind.Tcp: Interlocked.Increment(ref tcpOk); break;
                                 case ProbeKind.Tls: Interlocked.Increment(ref tlsOk); break;
                                 case ProbeKind.TlsFailed: Interlocked.Increment(ref tlsFail); break;
+                                case ProbeKind.LocalOnly: Interlocked.Increment(ref localOnly); break;
                             }
                             Callable.From(() =>
                             {
@@ -460,7 +604,9 @@ internal static class EasyTierNodeSettings
                             || !GodotObject.IsInstanceValid(layer)) return;
                         if (GodotObject.IsInstanceValid(probe)) probe.Disabled = false;
                         Status($"测试完成：{tcpOk} 个 TCP 端口可达，{tlsOk} 个 TLS 握手成功"
-                            + (tlsFail > 0 ? $"，{tlsFail} 个仅 TCP 通但 TLS 失败" : "") + "（仅供参考）。");
+                            + (tlsFail > 0 ? $"，{tlsFail} 个仅 TCP 通但 TLS 失败" : "")
+                            + (localOnly > 0 ? $"，{localOnly} 个非本机 ws:// 将被忽略" : "")
+                            + "（仅供参考）。");
                     }).CallDeferred();
                 }
                 catch (OperationCanceledException) { }
@@ -486,6 +632,47 @@ internal static class EasyTierNodeSettings
             });
         }
 
+        void TrySave()
+        {
+            string[] selected = SelectedEndpoints();
+            EasyTierPeerSelection nextSelection = new(
+                selected, custom.ToArray(), latencyFirst.ButtonPressed, recoveryGrace.ButtonPressed,
+                redundant.ButtonPressed, rememberRooms.ButtonPressed, widerPool.ButtonPressed, direct.ButtonPressed);
+            string? error = TrySaveSelection(
+                selection,
+                nextSelection,
+                readFailed,
+                EasyTierRoomStore.HasVault,
+                EasyTierRememberedRooms.PersistenceLocked,
+                vaultPassword.Text,
+                confirmPassword.Text,
+                static s => _ = EasyTierPeerCatalog.Validate(s),
+                EasyTierPeerCatalog.SaveCurrent,
+                EasyTierRememberedRooms.ChangePersistence,
+                out bool clearPasswords);
+            if (clearPasswords)
+            {
+                vaultPassword.Text = "";
+                confirmPassword.Text = "";
+            }
+            if (error is not null)
+            {
+                RefreshVaultUi();
+                Status(error);
+                if (vaultPassword.Visible && vaultPassword.Text.Length == 0)
+                    vaultPassword.GrabFocus();
+                return;
+            }
+            CloseModal();
+        }
+
+        rememberRooms.Toggled += _ => RefreshVaultUi();
+        vaultPassword.TextSubmitted += _ =>
+        {
+            if (confirmPassword.Visible) confirmPassword.GrabFocus();
+            else TrySave();
+        };
+        confirmPassword.TextSubmitted += _ => TrySave();
         add.Pressed += AddCustom;
         input.TextSubmitted += _ => AddCustom();
         probe.Pressed += StartProbe;
@@ -542,7 +729,11 @@ internal static class EasyTierNodeSettings
             {
                 InvalidateProbeResults();
                 RefreshRows();
-                if (added > 0) scroll.ScrollVertical = 0;
+                if (added > 0) Callable.From(() =>
+                {
+                    if (GodotObject.IsInstanceValid(scroll) && GodotObject.IsInstanceValid(rows))
+                        scroll.EnsureControlVisible(rows);
+                }).CallDeferred();
                 Status($"已导入 {added} 个新节点，勾选 {checkedCount} 个" + (invalid > 0 ? $"（跳过 {invalid} 项无效/超限）" : "") + "；保存后生效。");
             }
             else
@@ -550,34 +741,15 @@ internal static class EasyTierNodeSettings
                 Status(invalid > 0 ? $"剪贴板中未找到有效节点地址（跳过 {invalid} 项）。" : "剪贴板中的节点均已勾选或已达上限。");
             }
         };
-        save.Pressed += () =>
+        save.Pressed += TrySave;
+        cancel.Pressed += CloseModal;
+        layer.TreeExiting += () =>
         {
-            try
-            {
-                string[] selected = EasyTierPeerCatalog.Public.Select(p => p.Endpoint).Concat(custom)
-                    .Where(endpoint => enabled.Contains(EasyTierPeerCatalog.Key(endpoint))).ToArray();
-                if (rememberRooms.ButtonPressed && (!EasyTierRememberedRooms.PersistenceLocked || vaultPassword.Text.Length != 0 || !selection.StoreRoomCodes))
-                {
-                    if (confirmPassword.Visible && vaultPassword.Text != confirmPassword.Text)
-                    {
-                        Status("两次口令不一致。");
-                        return;
-                    }
-                    EasyTierRememberedRooms.ChangePersistence(true, vaultPassword.Text);
-                }
-                vaultPassword.Text = "";
-                confirmPassword.Text = "";
-                EasyTierPeerCatalog.SaveCurrent(new(selected, custom.ToArray(), latencyFirst.ButtonPressed, recoveryGrace.ButtonPressed, redundant.ButtonPressed, rememberRooms.ButtonPressed, widerPool.ButtonPressed, direct.ButtonPressed));
-                if (!rememberRooms.ButtonPressed) EasyTierRememberedRooms.ChangePersistence(false);
-                layer.QueueFree();
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
-            {
-                Status(ex is InvalidOperationException ? ex.Message : "未能保存节点设置，请检查用户目录权限。");
-            }
+            CancelActiveProbe(closing: true);
+            if (GodotObject.IsInstanceValid(modalViewport))
+                modalViewport!.GuiFocusChanged -= KeepFocusInModal;
         };
-        cancel.Pressed += layer.QueueFree;
-        layer.TreeExiting += () => CancelActiveProbe(closing: true);
+        RefreshVaultUi();
         RefreshRows();
         Status(readFailed ? "无法读取原设置；当前未勾选任何节点。点击保存才会替换。" : null);
         void Fit()
@@ -589,16 +761,159 @@ internal static class EasyTierNodeSettings
         }
         overlay.Resized += Fit;
         tree.Root.AddChild(layer);
+        modalViewport = overlay.GetViewport();
+        previousFocus = modalViewport?.GuiGetFocusOwner();
+        if (modalViewport is not null) modalViewport.GuiFocusChanged += KeepFocusInModal;
+        RefreshModalFocus();
         Fit();
         cancel.GrabFocus();
     }
 
-    private static async Task<(string Text, Color Color, ProbeKind Kind)> ProbeEndpointAsync(string endpoint, CancellationToken ct)
+    internal static string? TrySaveSelection(
+        EasyTierPeerSelection previousSelection,
+        EasyTierPeerSelection nextSelection,
+        bool readFailed,
+        bool hasVault,
+        bool persistenceLocked,
+        string password,
+        string confirm,
+        Action<EasyTierPeerSelection> validate,
+        Action<EasyTierPeerSelection> saveSelection,
+        Action<bool, string> changePersistence,
+        out bool clearPasswordFields)
+    {
+        clearPasswordFields = false;
+        bool wantStore = nextSelection.StoreRoomCodes;
+        bool previouslyStored = previousSelection.StoreRoomCodes;
+
+        if (!wantStore)
+        {
+            try
+            {
+                validate(nextSelection);
+                saveSelection(nextSelection);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                return ex is InvalidOperationException ? ex.Message : "未能保存节点设置，请检查用户目录权限。";
+            }
+            try
+            {
+                changePersistence(false, "");
+                clearPasswordFields = true;
+                return null;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                if (!readFailed && previouslyStored)
+                    try { saveSelection(previousSelection); } catch { }
+                return ex is InvalidOperationException ? ex.Message : "未能删除旧房间码记录，请检查存储权限。";
+            }
+        }
+
+        if (!persistenceLocked)
+        {
+            try
+            {
+                validate(nextSelection);
+                saveSelection(nextSelection);
+                clearPasswordFields = true;
+                return null;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                return ex is InvalidOperationException ? ex.Message : "未能保存节点设置，请检查用户目录权限。";
+            }
+        }
+
+        if (!hasVault)
+        {
+            if (password.Length == 0)
+                return "请先输入至少 12 个字符的新口令，或取消勾选加密保存房间码。";
+            if (password.Length is < 12 or > 160)
+                return "房间码口令需为 12–160 个字符。";
+            if (!string.Equals(password, confirm, StringComparison.Ordinal))
+                return "两次口令不一致。";
+            try
+            {
+                validate(nextSelection);
+                saveSelection(nextSelection);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                return ex is InvalidOperationException ? ex.Message : "未能保存节点设置，请检查用户目录权限。";
+            }
+            try
+            {
+                changePersistence(true, password);
+                clearPasswordFields = true;
+                return null;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                try
+                {
+                    saveSelection((readFailed ? nextSelection : previousSelection) with { StoreRoomCodes = false });
+                }
+                catch { }
+                return ex is InvalidOperationException ? ex.Message : "未能创建加密房间码记录，请检查存储权限。";
+            }
+        }
+
+        if (password.Length == 0)
+        {
+            if (!previouslyStored)
+                return "检测到本机已有加密房间码记录，请输入原口令解锁，或取消勾选并保存以清除旧记录。";
+            try
+            {
+                validate(nextSelection);
+                saveSelection(nextSelection);
+                return null;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                return ex is InvalidOperationException ? ex.Message : "未能保存节点设置，请检查用户目录权限。";
+            }
+        }
+
+        try
+        {
+            validate(nextSelection);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return ex.Message;
+        }
+        try
+        {
+            changePersistence(true, password);
+            clearPasswordFields = true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            return ex is InvalidOperationException ? ex.Message : "无法解锁房间码，请检查口令和存储权限。";
+        }
+        try
+        {
+            saveSelection(nextSelection);
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            return ex is InvalidOperationException ? ex.Message : "房间码已解锁，但未能保存节点设置，请检查用户目录权限后重试保存。";
+        }
+    }
+
+    internal static bool IsNonLoopbackWs(Uri uri) => uri.Scheme == "ws" && !uri.IsLoopback;
+
+    internal static async Task<(string Text, Color Color, ProbeKind Kind)> ProbeEndpointAsync(string endpoint, CancellationToken ct)
     {
         if (!Uri.TryCreate(endpoint, UriKind.Absolute, out Uri? uri))
             return ("无效", BadInk, ProbeKind.Failed);
         if (uri.Scheme is "udp" or "txt" or "srv")
             return ("UDP/DNS", MutedInk, ProbeKind.Skipped);
+        if (IsNonLoopbackWs(uri))
+            return ("仅限本机", WarnInk, ProbeKind.LocalOnly);
         if (uri.Scheme is not ("tcp" or "ws" or "wss" or "https"))
             return ("不支持", MutedInk, ProbeKind.Skipped);
 

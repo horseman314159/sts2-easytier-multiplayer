@@ -1,5 +1,6 @@
 using System;
 using Godot;
+using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Runs;
 
 namespace Sts2LanConnect.Scripts;
@@ -8,6 +9,9 @@ namespace Sts2LanConnect.Scripts;
 // A room's credential-bearing object is used only as an in-memory reference, never shown.
 internal static class LanQuickReloadProgress
 {
+    private const int MaxConsecutiveErrors = 5;
+    private const long RetryBackoffMs = 2_000;
+
     internal enum Stage
     {
         HostNotice, HostRestore, HostWait, HostFailed,
@@ -27,6 +31,8 @@ internal static class LanQuickReloadProgress
     private static PanelContainer? _panel;
     private static Label? _message;
     private static string _display = "";
+    private static int _consecutiveErrors;
+    private static long _retryAfter;
     private static bool _uiUnavailable;
 
     internal static void BeginHost(EasyTierRoom room) =>
@@ -105,40 +111,58 @@ internal static class LanQuickReloadProgress
     internal static void Tick()
     {
         if (_uiUnavailable) return;
+        long now = System.Environment.TickCount64;
+        if (_consecutiveErrors > 0 && now < _retryAfter) return;
         try
         {
-            long now = System.Environment.TickCount64;
-            if (_operation is not { } state || now >= state.ShowUntil ||
-                (state.Current == Stage.HostWait && (RunManager.Instance.IsInProgress || !EasyTierSession.IsRunning)))
-            {
-                _operation = null;
-                if (GodotObject.IsInstanceValid(_panel)) _panel!.Hide();
-                return;
-            }
-
-            if (!GodotObject.IsInstanceValid(_panel) || !GodotObject.IsInstanceValid(_message))
-            {
-                if (Engine.GetMainLoop() is not SceneTree tree) return;
-                Build(tree);
-            }
-
-            long seconds = Math.Max(0, now - state.StartedAt) / 1000;
-            string step = state.Current switch
-            {
-                Stage.HostNotice => "1/3", Stage.HostRestore => "2/3", Stage.HostWait => "3/3",
-                Stage.GuestWait => "1/5", Stage.GuestOpen => "2/5", Stage.GuestFind => "3/5",
-                Stage.GuestHandshake => "4/5", Stage.GuestRoster => "5/5", _ => ""
-            };
-            string status = step.Length == 0 ? TextFor(state.Current) : step + "  ·  " + TextFor(state.Current);
-            if (state.Current is not (Stage.HostWait or Stage.HostFailed or Stage.GuestReady or Stage.GuestFailed))
-                status += $"  ·  {seconds} 秒";
-            if (_display != status) _message!.Text = _display = status;
-            float width = Math.Clamp(_panel!.GetViewportRect().Size.X - 30, 200, 500);
-            _panel.OffsetLeft = -width * .5f;
-            _panel.OffsetRight = width * .5f;
-            _panel.Show();
+            TickCore(now);
+            _consecutiveErrors = 0;
+            _retryAfter = 0;
         }
-        catch { _uiUnavailable = true; /* Never interfere with native reload or join. */ }
+        catch (Exception ex)
+        {
+            _consecutiveErrors++;
+            _retryAfter = now + RetryBackoffMs;
+            bool disabled = _consecutiveErrors >= MaxConsecutiveErrors;
+            if (disabled) _uiUnavailable = true;
+            // Never interfere with native reload or join.
+            Log.Warn(disabled
+                ? $"sts2_lan_connect quick reload progress disabled after {_consecutiveErrors} consecutive errors: {ex.GetType().Name}"
+                : $"sts2_lan_connect quick reload progress error ({_consecutiveErrors}/{MaxConsecutiveErrors}), retrying in 2s: {ex.GetType().Name}");
+        }
+    }
+
+    private static void TickCore(long now)
+    {
+        if (_operation is not { } state || now >= state.ShowUntil ||
+            (state.Current == Stage.HostWait && (RunManager.Instance.IsInProgress || !EasyTierSession.IsRunning)))
+        {
+            _operation = null;
+            if (GodotObject.IsInstanceValid(_panel)) _panel!.Hide();
+            return;
+        }
+
+        if (!GodotObject.IsInstanceValid(_panel) || !GodotObject.IsInstanceValid(_message))
+        {
+            if (Engine.GetMainLoop() is not SceneTree tree) return;
+            Build(tree);
+        }
+
+        long seconds = Math.Max(0, now - state.StartedAt) / 1000;
+        string step = state.Current switch
+        {
+            Stage.HostNotice => "1/3", Stage.HostRestore => "2/3", Stage.HostWait => "3/3",
+            Stage.GuestWait => "1/5", Stage.GuestOpen => "2/5", Stage.GuestFind => "3/5",
+            Stage.GuestHandshake => "4/5", Stage.GuestRoster => "5/5", _ => ""
+        };
+        string status = step.Length == 0 ? TextFor(state.Current) : step + "  ·  " + TextFor(state.Current);
+        if (state.Current is not (Stage.HostWait or Stage.HostFailed or Stage.GuestReady or Stage.GuestFailed))
+            status += $"  ·  {seconds} 秒";
+        if (_display != status) _message!.Text = _display = status;
+        float width = Math.Clamp(_panel!.GetViewportRect().Size.X - 30, 200, 500);
+        _panel.OffsetLeft = -width * .5f;
+        _panel.OffsetRight = width * .5f;
+        _panel.Show();
     }
 
     private static string TextFor(Stage stage) => stage switch

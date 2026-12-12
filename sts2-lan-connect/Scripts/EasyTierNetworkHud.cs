@@ -465,12 +465,16 @@ internal sealed partial class EasyTierNetworkHud : CanvasLayer
 
     private void Render()
     {
+        bool emptyUnavailable = _snapshot is { Peers.Count: 0 } empty
+            && (empty.OverviewIssue != EasyTierHudIssue.None || empty.DetailIssue != EasyTierHudIssue.None);
         string status = _snapshot is null
             ? (_stale ? "暂时读不到本机 EasyTier 数据，正在重试" : "正在读取本机 EasyTier 数据…")
-            : (_stale ? "线路采集暂不可用 · 显示上次线路记录"
-                : LinkSampleOld ? "线路正在刷新 · 显示上次线路记录" : DescribeNodes(_snapshot, _source));
+            : emptyUnavailable
+                ? "暂时读不到本机 EasyTier 节点状态，正在重试"
+                : (_stale ? "线路采集暂不可用 · 显示上次线路记录"
+                    : LinkSampleOld ? "线路正在刷新 · 显示上次线路记录" : DescribeNodes(_snapshot, _source));
         var frame = GameQuality;
-        bool useGameCompact = _tab == 2 && frame is not null && (frame.Host || _snapshot is null);
+        bool useGameCompact = _tab == 2 && frame is not null && (frame.Host || _snapshot is null || emptyUnavailable);
         if (_stale && _readFailureHint is { } reason) status += $" · {reason}";
         if (useGameCompact) status += " · 下方显示游戏实测";
         if (_status.Text != status) _status.Text = status;
@@ -489,13 +493,15 @@ internal sealed partial class EasyTierNetworkHud : CanvasLayer
         }
         if (_snapshot is not { Peers.Count: > 0 } snapshot)
         {
-            string emptyKey = _stale ? "empty-reader-error" : "empty";
+            string emptyKey = _stale ? "empty-reader-error" : emptyUnavailable ? "empty-unavailable" : "empty";
             if (_layouts[_tab] == emptyKey) return;
             ClearView(_tab);
             _layouts[_tab] = emptyKey;
             _body.AddChild(Text(_stale
                 ? "这是本机网络面板读取失败，不代表游戏已断开。"
-                : "等待 EasyTier 提供节点数据。", 15, Muted));
+                : emptyUnavailable
+                    ? "暂时读不到本机 EasyTier 节点状态，正在重试；这不代表游戏已断开。"
+                    : "等待 EasyTier 提供节点数据。", 15, Muted));
             return;
         }
         var endpoint = _source;
@@ -510,7 +516,7 @@ internal sealed partial class EasyTierNetworkHud : CanvasLayer
         var layoutPeers = _tab == 2 ? shown.Peers.Where(p => !p.Public) : shown.Peers;
         string layout = string.Join("\n", layoutPeers.Select(p => _tab == 2
             ? $"{p.Id}|{Nickname(p)}"
-            : $"{p.Id}|{p.Local}|{p.Public}|{p.Hops}|{p.NextHop}|{p.Ip}|{p.Name}|{Nickname(p)}|{p.Version}|{p.Nat}|{p.Tunnel}"));
+            : $"{p.Id}|{p.Local}|{p.Public}|{p.Hops}|{p.NextHop}|{p.ManagedFirstHop}|{p.ManagedDetail is not null}|{p.Ip}|{p.Name}|{Nickname(p)}|{p.Version}|{p.Nat}|{p.Tunnel}"));
         if (_layouts[_tab] == layout)
         {
             if (_tab == 0) _graph?.RefreshMetrics(byId);
@@ -676,6 +682,8 @@ internal sealed partial class EasyTierNetworkHud : CanvasLayer
         line.AddChild(title);
         if (!peer.Local && peer.Hops > 0)
             line.AddChild(Pill(peer.Hops == 1 ? "直连" : $"{peer.Hops} 跳中继", peer.Hops == 1 ? Teal : Amber, borderTint: true));
+        else if (!peer.Local && peer.ManagedFirstHop)
+            line.AddChild(Pill("首跳中继", Amber, borderTint: true));
         line.AddChild(Pill(peer.Local ? "本机" : peer.Public ? "中继" : "玩家", roleColor));
         stack.AddChild(line);
         Quality q = QualityForPeer(peer);
@@ -735,10 +743,11 @@ internal sealed partial class EasyTierNetworkHud : CanvasLayer
         }
         if (peer.ManagedDetail is { } detail)
         {
-            var live=Text(detail,14,Muted);
-            live.AutowrapMode=TextServer.AutowrapMode.WordSmart;
+            var live = Text(detail, 14, Muted);
+            live.AutowrapMode = TextServer.AutowrapMode.WordSmart;
             stack.AddChild(live);
-            _metricRefresh[1].Add(peers=>UpdateText(live,peers[peer.Id].ManagedDetail??""));
+            uint id = peer.Id;
+            _metricRefresh[1].Add(peers => UpdateText(live, peers[id].ManagedDetail ?? ""));
         }
         stack.AddChild(Text("连接路径", 14, Ink));
         var path = new HFlowContainer();

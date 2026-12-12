@@ -17,6 +17,7 @@ internal static class JoinFriendScreenPatches
     private const string SidebarName = "Sts2EasyTierJoinSidebar";
     private const string NarrowSidebarButton = "Sts2EasyTierNarrowSidebarButton";
     private const string RejoinButtonName = "Sts2RejoinLastEasyTierRoom";
+    private const string VaultLockedHintName = "Sts2EasyTierVaultLockedHint";
     private static EasyTierRoom? LastJoinedRoom => EasyTierRememberedRooms.Current.Guests.FirstOrDefault();
     private static bool _joiningRemote;
     private static readonly ConditionalWeakTable<NJoinFriendScreen, EasyTierFriendRoomBrowser> FriendRoomRows = new();
@@ -52,16 +53,26 @@ internal static class JoinFriendScreenPatches
         try
         {
             InstallLanJoinControls(screen);
-            if (screen.IsVisibleInTree()) PlaceJoinSidebar(screen);
             RefreshStoredEndpoint(screen);
             RefreshStoredPlayerName(screen);
+            if (FindJoinContainer(screen) is { } joinContainer)
+            {
+                bool hasRemembered = LastJoinedRoom is not null;
+                if (joinContainer.GetNodeOrNull<Button>(RejoinButtonName) is { } recent)
+                {
+                    recent.Visible = hasRemembered;
+                    recent.Disabled = _joiningRemote || EasyTierSteamInvites.IsBusy || EasyTierSession.IsRunning;
+                }
+                if (joinContainer.GetNodeOrNull<Label>(VaultLockedHintName) is { } lockedHint)
+                {
+                    lockedHint.Visible = !hasRemembered
+                        && EasyTierRoomStore.HasVault
+                        && EasyTierRememberedRooms.PersistenceLocked;
+                }
+            }
+            if (screen.IsVisibleInTree()) PlaceJoinSidebar(screen);
             if (screen.IsVisibleInTree() && FriendRoomRows.TryGetValue(screen, out var discovery))
                 discovery.Refresh(RoomJoinBusy);
-            if (FindJoinContainer(screen)?.GetNodeOrNull<Button>(RejoinButtonName) is { } recent)
-            {
-                recent.Visible = LastJoinedRoom is not null;
-                recent.Disabled = _joiningRemote || EasyTierSteamInvites.IsBusy || EasyTierSession.IsRunning;
-            }
         }
         catch (Exception ex)
         {
@@ -219,6 +230,16 @@ internal static class JoinFriendScreenPatches
                 TaskHelper.RunSafely(JoinRemoteAsync(screen, roomCode, remoteJoin, room));
         };
         container.AddChild(rejoin);
+        Label vaultLockedHint = new()
+        {
+            Name = VaultLockedHintName,
+            Text = "已加密保存的房间码尚未解锁，请在「EasyTier 节点设置」输入口令解锁后再使用重进。",
+            AutowrapMode = TextServer.AutowrapMode.WordSmart,
+            Visible = LastJoinedRoom is null && EasyTierRoomStore.HasVault && EasyTierRememberedRooms.PersistenceLocked
+        };
+        vaultLockedHint.AddThemeFontSizeOverride("font_size", 14);
+        vaultLockedHint.AddThemeColorOverride("font_color", EasyTierOverlayStyle.Muted);
+        container.AddChild(vaultLockedHint);
         container.AddChild(new HSeparator());
         container.AddChild(title);
         container.AddChild(endpointInput);
@@ -236,6 +257,7 @@ internal static class JoinFriendScreenPatches
             Name = NarrowSidebarButton,
             Text = "EasyTier / LAN",
             CustomMinimumSize = new Vector2(0, 32),
+            Theme = EasyTierOverlayStyle.Controls,
             Visible = false
         };
         EasyTierOverlayFont.Apply(narrowButton);

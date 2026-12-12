@@ -27,6 +27,8 @@ internal static class MultiplayerSubmenuPatches
 
     private static readonly FieldInfo? RunSaveManagerField = typeof(SaveManager).GetField(
         "_runSaveManager", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static AcceptDialog? _resumeDialog;
+    private static AcceptDialog? _modeDialog;
 
     internal static void InstallNativeLoadGuard()
     {
@@ -205,7 +207,7 @@ internal static class MultiplayerSubmenuPatches
                 bool stopped = EasyTierSession.DisconnectAndStop();
                 EnsureRemoteButtons(submenu, hostButton);
                 if (!stopped)
-                    LanConnectPopupUtil.ShowInfo("正在关闭本机的 EasyTier 联机进程。关闭后可重新创建远程房间。");
+                    LanConnectPopupUtil.ShowInfo("正在关闭本机的 EasyTier 联机服务。关闭后可重新创建远程房间。");
             }));
             parent.AddChild(remote);
             parent.MoveChild(remote, hostButton.GetIndex() + 2);
@@ -233,38 +235,61 @@ internal static class MultiplayerSubmenuPatches
 
     private static void ChooseRemoteResume(NMultiplayerSubmenu submenu)
     {
-        if (EasyTierRememberedRooms.Current.Host is null)
+        bool hasHost = EasyTierRememberedRooms.Current.Host is not null;
+        bool vaultLocked = !hasHost && EasyTierRoomStore.HasVault && EasyTierRememberedRooms.PersistenceLocked;
+        if (!hasHost && !vaultLocked)
         {
             OnLanContinuePressed(submenu, remote: true);
             return;
         }
-        if (Engine.GetMainLoop() is not SceneTree tree || !GodotObject.IsInstanceValid(submenu)) return;
+        if (GodotObject.IsInstanceValid(_resumeDialog) || Engine.GetMainLoop() is not SceneTree tree || !GodotObject.IsInstanceValid(submenu)) return;
         var dialog = new AcceptDialog
         {
             Title = "继续远程联机",
-            DialogText = "通常复用原房间码。如果原队友连上中继却找不到房主路由，可以换新房间码，只重建 EasyTier 网络，不改变存档和原玩家名单。",
+            DialogText = vaultLocked
+                ? "本机已加密保存之前的房间码，当前尚未解锁。\n如需沿用原房间码，请先前往「EasyTier 节点设置」输入口令并保存以解锁；也可以直接换新房间码续局，不改变存档和原玩家名单。"
+                : "通常复用原房间码。如果原队友连上中继却找不到房主路由，可以换新房间码，只重建 EasyTier 网络，不改变存档和原玩家名单。",
             DialogAutowrap = true,
             OkButtonText = "取消"
         };
+        _resumeDialog = dialog;
+        void Close()
+        {
+            if (ReferenceEquals(_resumeDialog, dialog)) _resumeDialog = null;
+            dialog.QueueFree();
+        }
         void Resume(bool renew)
         {
-            dialog.QueueFree();
+            Close();
             if (GodotObject.IsInstanceValid(submenu) && submenu.IsVisibleInTree()
                 && !EasyTierSession.IsRunning && SaveManager.Instance.HasMultiplayerRunSave)
                 TaskHelper.RunSafely(ContinueAsync(submenu, remote: true, renewRoom: renew));
         }
-        dialog.AddButton("用原房间码续局", true, "reuse").Pressed += () => Resume(false);
-        dialog.AddButton("换新房间码续局", false, "renew").Pressed += () => Resume(true);
-        dialog.Confirmed += dialog.QueueFree;
-        dialog.CloseRequested += dialog.QueueFree;
+        if (vaultLocked)
+        {
+            dialog.AddButton("打开节点设置解锁", true, "unlock").Pressed += () =>
+            {
+                Close();
+                EasyTierNodeSettings.Show();
+            };
+            dialog.AddButton("换新房间码续局", false, "renew").Pressed += () => Resume(true);
+        }
+        else
+        {
+            dialog.AddButton("用原房间码续局", true, "reuse").Pressed += () => Resume(false);
+            dialog.AddButton("换新房间码续局", false, "renew").Pressed += () => Resume(true);
+        }
+        dialog.Confirmed += Close;
+        dialog.Canceled += Close;
+        dialog.CloseRequested += Close;
         tree.Root.AddChild(dialog);
         EasyTierOverlayFont.Apply(dialog);
-        dialog.PopupCentered(new Vector2I(525, 0));
+        dialog.PopupCentered(new Vector2I(540, 0));
     }
 
     private static void ChooseRemoteMode(NMultiplayerSubmenu submenu)
     {
-        if (Engine.GetMainLoop() is not SceneTree tree || !GodotObject.IsInstanceValid(submenu)) return;
+        if (GodotObject.IsInstanceValid(_modeDialog) || Engine.GetMainLoop() is not SceneTree tree || !GodotObject.IsInstanceValid(submenu)) return;
         bool unlocked = LanConnectHostFlow.DreadUnlocked();
         var dialog = new AcceptDialog
         {
@@ -273,9 +298,15 @@ internal static class MultiplayerSubmenuPatches
             DialogAutowrap = true,
             OkButtonText = "取消"
         };
+        _modeDialog = dialog;
+        void Close()
+        {
+            if (ReferenceEquals(_modeDialog, dialog)) _modeDialog = null;
+            dialog.QueueFree();
+        }
         void Create(GameMode mode)
         {
-            dialog.QueueFree();
+            Close();
             if (GodotObject.IsInstanceValid(submenu) && submenu.IsVisibleInTree() && !EasyTierSession.IsRunning)
                 OnLanCreatePressed(submenu, remote: true, mode: mode);
         }
@@ -283,8 +314,9 @@ internal static class MultiplayerSubmenuPatches
         var dread = dialog.AddButton("恐惧房间", false, "dread");
         dread.Disabled = !unlocked;
         dread.Pressed += () => Create(GameMode.Dread);
-        dialog.Confirmed += dialog.QueueFree;
-        dialog.CloseRequested += dialog.QueueFree;
+        dialog.Confirmed += Close;
+        dialog.Canceled += Close;
+        dialog.CloseRequested += Close;
         tree.Root.AddChild(dialog);
         EasyTierOverlayFont.Apply(dialog);
         dialog.PopupCentered(new Vector2I(430, 0));

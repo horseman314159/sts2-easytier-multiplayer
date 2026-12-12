@@ -132,6 +132,7 @@ internal static class LanConnectHostFlow
             ? EasyTierConnectProgress.Begin(true, EasyTierConnectProgress.Stage.HostSave) : null;
         EasyTierSession.Lease? lease = null;
         NetHostGameService? netService = null;
+        bool startingRemote = false;
         try
         {
             var loadResult = checkpoint is null
@@ -158,8 +159,10 @@ internal static class LanConnectHostFlow
             {
                 NSubmenu? from = stack.Peek();
                 progress?.Set(EasyTierConnectProgress.Stage.HostLocal);
+                startingRemote = true;
                 lease = await EasyTierSession.StartAsync(room, host: true,
                     quickReload: previousRoom is not null && checkpoint is not null, progress: progress);
+                startingRemote = false;
                 if (!GodotObject.IsInstanceValid(stack) || !stack.IsInsideTree()
                     || !ReferenceEquals(stack.Peek(), from))
                 {
@@ -204,6 +207,15 @@ internal static class LanConnectHostFlow
         catch (OperationCanceledException)
         {
             if (lease is not null) EasyTierSession.DisconnectAndStop(lease);
+        }
+        catch (Exception ex) when (remote && (ex is EasyTierNodesNotConfiguredException or InvalidOperationException
+            || (startingRemote && ex is System.IO.IOException or System.Net.Sockets.SocketException or TimeoutException or System.Net.WebSockets.WebSocketException)))
+        {
+            if (lease is not null) EasyTierSession.DisconnectAndStop(lease);
+            progress?.Finish(EasyTierConnectProgress.Stage.HostFailed);
+            if (netService?.IsConnected == true) netService.Disconnect(NetError.Quit, now: true);
+            MegaCrit.Sts2.Core.Logging.Log.Warn($"sts2_lan_connect remote resume failed: {ex.GetType().Name}");
+            EasyTierUi.ShowFailure(ex);
         }
         catch (Exception ex)
         {

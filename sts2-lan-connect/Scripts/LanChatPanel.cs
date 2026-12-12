@@ -440,13 +440,16 @@ internal sealed partial class LanChatPanel : PanelContainer
 
     private void ApplyLayout()
     {
+        if (!GodotObject.IsInstanceValid(this) || !IsInsideTree() || GetViewport() is not { } viewport)
+            return;
+
         Vector2 viewportSize = GetViewportRect().Size;
         // Align right with the F9 network button and grow downward when opened.
         // An explicitly dragged position remains the user's choice.
         Vector2 requested = _savedPosition ?? new Vector2(
             viewportSize.X - Size.X - PanelMargin, EasyTierNetworkHud.DefaultDockTop(viewportSize.Y) + GapFromNetworkDock);
         Vector2 placed = ConstrainPosition(requested, viewportSize);
-        if (_savedPosition is null && EasyTierNetworkHud.ChatObstacle(GetViewport()) is Rect2 global)
+        if (_savedPosition is null && EasyTierNetworkHud.ChatObstacle(viewport) is Rect2 global)
         {
             // Convert the overlay's viewport rectangle to this parent’s
             // coordinates. Dragging the HUD publishes only on release.
